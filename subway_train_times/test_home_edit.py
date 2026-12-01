@@ -65,7 +65,7 @@ class FieldNotesTests(unittest.TestCase):
     def test_status_version_and_refresh_contract(self):
         self.assertEqual(self.client.get('/status').json['renderer_version'], 'field-notes-2-weekday-art')
         self.assertEqual(self.client.get('/status').json['layout'], 'home_edit')
-        self.assertEqual(self.client.get('/refresh-rate').json['refresh_minutes'], 15)
+        self.assertEqual(self.client.get('/refresh-rate').json['refresh_minutes'], 30)
 
     def test_weather_sparse_extreme_and_today_by_date(self):
         self.assertEqual(home_edit.forecast_index(WEATHER, NOW), 1)

@@ -119,10 +119,10 @@ def get_presence_detector():
 
 
 
-REFRESH_POLICY_VERSION = "shared-presence-15-60-60-v1"
-REFRESH_HOME_SECONDS = 900
-REFRESH_AWAY_SECONDS = 3600
-REFRESH_NIGHT_SECONDS = 3600
+REFRESH_POLICY_VERSION = "shared-presence-30-90-90-v1"
+REFRESH_HOME_SECONDS = 1800
+REFRESH_AWAY_SECONDS = 5400
+REFRESH_NIGHT_SECONDS = 5400
 NEW_YORK = ZoneInfo("America/New_York")
 DEFAULT_NIGHT_HOURS = {"start": 1, "end": 7}
 
@@ -396,7 +396,7 @@ def create_overlay():
       id: optional stable id — re-posting the same id replaces the overlay
 
     At least one of title/text/image_b64 is required. The e-ink display
-    picks the change up on its next scheduled 15-minute poll.
+    picks the change up on its next scheduled 30-minute poll.
     """
     if overlay_store is None:
         return jsonify({"error": "overlay_store module not available"}), 500

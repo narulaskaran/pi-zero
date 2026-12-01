@@ -113,9 +113,10 @@ python3 get_train_times.py
 
 **Dynamic Refresh Rate System:**
 - Automatically adjusts display update frequency based on phone presence and time of day
-- **Fast refresh** when user's phone detected on WiFi (recommended: 60 seconds = 1 minute)
-- **Slow refresh** when no phones detected (recommended: 1800 seconds = 30 minutes)
-- **Night mode**: Uses slow refresh between 1am-7am regardless of presence (recommended: 1800 seconds = 30 minutes)
+- **Fast refresh** when a configured phone is on Wi-Fi: 30 minutes
+- **Slow refresh** when no phones are detected: 90 minutes
+- **Night mode**: 90 minutes between 1am-7am New York time, regardless of presence
+- Intervals are fixed in `subway_server.py`. `config.yaml` `refresh_rate.intervals` is not applied; only `night_hours` and the device MAC list are read. Missing or stale presence uses the 30-minute home rate.
 - **Shared presence detection architecture**:
   - `waveshare_display` polls every 45s and writes to `/tmp/presence_state.json`
   - `subway_server` reads from shared file (no arp-scan in request path!)
@@ -127,13 +128,12 @@ python3 get_train_times.py
   - **10-minute grace period**: Stays "HOME" for 10 min after last detection (handles WiFi power-saving)
   - **Fail-open behavior**: Defaults to fast refresh on errors (better to refresh often than miss updates)
   - Supports multiple MAC addresses (user phone, partner phone, etc.)
-- `/refresh-rate` endpoint returns `{"refresh_minutes": N}` where N is calculated from config seconds ÷ 60
+- `/refresh-rate` endpoint returns `{"refresh_minutes": N}` (30 at home, 90 away or at night)
 - Battery monitoring (optional): Arduino sends battery percentage to server for display
-- **Configuration in `config.yaml`** → `refresh_rate` → `intervals`:
-  - Values are in **SECONDS** (not minutes!)
-  - Example: `fast: 60` means 60 seconds = 1 minute refresh when home
-  - Server converts to minutes for Arduino: 60 seconds → 1 minute sleep
-  - Avoid very low values (e.g., 1-10 seconds) as they drain battery quickly
+- **Configuration in `config.yaml`** → `refresh_rate`:
+  - `devices`: phone MAC addresses used by the Waveshare presence scan
+  - `night_hours`: when the 90-minute night interval applies
+  - `intervals` values in this file are ignored
 
 **OTA Firmware Updates:**
 - Arduino firmware includes ArduinoOTA support for wireless updates

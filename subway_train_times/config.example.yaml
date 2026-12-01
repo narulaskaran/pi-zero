@@ -51,10 +51,8 @@ num_trains: 10
 #   - devices: List of device MAC addresses to monitor for proximity
 #              Format: "xx:xx:xx:xx:xx:xx" (colons, not hyphens - case-insensitive)
 #              Example: "68:44:65:21:50:36" ✓  NOT "68-44-65-21-50-36" ✗
-#   - intervals: Refresh intervals in SECONDS for different states
-#       - fast: When devices are detected nearby (recommended: 60 = 1 minute)
-#       - slow: When no devices detected (recommended: 1800 = 30 minutes)
-#       - night: During night hours regardless of presence (recommended: 1800 = 30 minutes)
+#   - intervals: Ignored. The server uses a fixed policy:
+#       home 30 minutes, away 90 minutes, night 90 minutes.
 #   - night_hours: Time range when night interval applies
 #       - start: Hour to begin night mode (24-hour format, e.g., 1 = 1 AM)
 #       - end: Hour to end night mode (24-hour format, e.g., 7 = 7 AM)
@@ -65,9 +63,9 @@ refresh_rate:
     - "68:44:65:21:50:36"  # Example: Your iPhone (use colons, not hyphens!)
     - "10:da:63:63:45:28"  # Example: Partner's Android phone
   intervals:
-    fast: 60               # Refresh every 60 seconds (1 minute) when devices are home
-    slow: 1800             # Refresh every 1800 seconds (30 minutes) when no devices are home
-    night: 1800            # Refresh every 1800 seconds (30 minutes) during night hours (1 AM - 7 AM)
+    fast: 30               # Ignored. Fixed policy: 30 minutes when a phone is home
+    slow: 90               # Ignored. Fixed policy: 90 minutes when everyone is away
+    night: 90              # Ignored. Fixed policy: 90 minutes during night hours
   night_hours:
     start: 1               # Night mode starts at 1 AM
     end: 7                 # Night mode ends at 7 AM

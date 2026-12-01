@@ -109,7 +109,7 @@ class WeekdayArtTests(unittest.TestCase):
                     status = client.get('/status').json
                     self.assertEqual(status['artwork']['object_id'], art_catalog.catalog()[n]['object_id'])
                     self.assertEqual(status['renderer_version'], 'field-notes-2-weekday-art')
-                    self.assertEqual(client.get('/refresh-rate').json['refresh_minutes'], 15)
+                    self.assertEqual(client.get('/refresh-rate').json['refresh_minutes'], 30)
         # Weekday change must actually alter the art pixels, not just metadata.
         for a,b in zip(empty_images,empty_images[1:]):
             self.assertIsNotNone(ImageChops.difference(a.convert('L'),b.convert('L')).crop((386,87,755,425)).getbbox())
