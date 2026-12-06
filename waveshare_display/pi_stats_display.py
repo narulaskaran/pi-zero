@@ -12,7 +12,8 @@ import signal
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import yaml
+sys.path.insert(0, str(Path(__file__).parent.parent / "subway_train_times"))
+from config_loader import load_yaml_config
 
 from epaper_driver import EPaperDisplay
 from renderer import SystemRenderer
@@ -42,26 +43,12 @@ class PiStatsDisplay:
         self.update_count = 0
 
     def _load_config(self, config_path):
-        """Load configuration from YAML file."""
-        config_file = Path(config_path)
-
-        # Try local config first
-        if not config_file.exists():
-            # Fall back to parent subway_train_times config
-            parent_config = Path(__file__).parent.parent / "subway_train_times" / "config.yaml"
-            if parent_config.exists():
-                print(f"Using parent config: {parent_config}")
-                config_file = parent_config
-            else:
-                print(f"Warning: Config file not found, using defaults")
-                return {}
-
-        try:
-            with open(config_file, 'r') as f:
-                return yaml.safe_load(f) or {}
-        except yaml.YAMLError as e:
-            print(f"Error parsing config: {e}")
-            return {}
+        """Load configuration from YAML file, falling back to subway_train_times/config.yaml."""
+        parent_config = Path(__file__).parent.parent / "subway_train_times" / "config.yaml"
+        config = load_yaml_config(config_path, parent_config)
+        if not config:
+            print("Warning: Config file not found or empty, using defaults")
+        return config
 
     def update_display(self):
         """Update the display with current system stats."""

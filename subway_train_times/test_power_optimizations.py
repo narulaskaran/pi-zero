@@ -1,0 +1,206 @@
+"""Isolated tests for Pi Zero server power/latency optimizations."""
+import base64
+import copy
+import io
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from PIL import Image
+import home_edit
+import subway_server as server
+from test_home_edit import WEATHER, NOW, FixedDateTime
+
+
+class PowerOptimizationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+        server._weather_cache.clear()
+        server._air_cache.clear()
+        self.patches = [
+            patch.object(server, 'load_config', return_value={}),
+            patch.object(server.overlay_store, 'OVERLAY_FILE', self.state / 'overlays.json'),
+            patch.object(server.overlay_store, 'IMAGE_DIR', self.state / 'images'),
+            patch.object(server, 'get_air_quality', return_value=37),
+            patch.object(server, 'get_weather', return_value=copy.deepcopy(WEATHER)),
+            patch.object(server, 'datetime', FixedDateTime),
+            patch.object(server.overlay_store, '_now', return_value=NOW),
+            patch.object(server.SharedPresenceState, 'read_state', return_value=(True, None, False)),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.client = server.app.test_client()
+
+    def test_weather_cache_hits_for_15_minutes_and_short_caches_errors(self):
+        server._weather_cache.clear()
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = WEATHER
+        mock_resp.raise_for_status.return_value = None
+
+        clock = [1000.0]
+        with patch.object(server.requests, 'get', return_value=mock_resp) as req_get, \
+             patch.object(server.time, 'monotonic', side_effect=lambda: clock[0]):
+            first = server.get_weather.__wrapped__(40.78, -73.97) if hasattr(server.get_weather, '__wrapped__') else None
+            self.assertIsNone(first)  # sanity: real function is unpatched outside self.patches
+
+        # Call the real get_weather directly by stopping the get_weather patch
+        self.patches[4].stop()
+        with patch.object(server.requests, 'get', return_value=mock_resp) as req_get, \
+             patch.object(server.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
+            clock[0] += 899.0
+            self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
+            self.assertEqual(req_get.call_count, 1)
+
+            # After 900s (15 min), cache expires and refetches
+            clock[0] += 2.0
+            self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
+            self.assertEqual(req_get.call_count, 2)
+
+        # Error short-caching (60s)
+        server._weather_cache.clear()
+        with patch.object(server.requests, 'get', side_effect=OSError('offline')) as req_get, \
+             patch.object(server.time, 'monotonic', side_effect=lambda: clock[0]):
+            self.assertIsNone(server.get_weather(40.78, -73.97))
+            clock[0] += 30.0
+            self.assertIsNone(server.get_weather(40.78, -73.97))
+            self.assertEqual(req_get.call_count, 1)
+            clock[0] += 35.0
+            self.assertIsNone(server.get_weather(40.78, -73.97))
+            self.assertEqual(req_get.call_count, 2)
+        self.patches[4].start()
+
+    def test_load_config_caches_by_mtime_and_reloads_on_change(self):
+        import config_loader
+        self.patches[0].stop()
+        cfg_file = self.state / 'config.yaml'
+        cfg_file.write_text('server:\n  port: 5000\n')
+        config_loader.clear_config_cache()
+
+        with patch.object(server, 'SCRIPT_DIR', self.state), \
+             patch.object(config_loader.yaml, 'safe_load', wraps=config_loader.yaml.safe_load) as safe_load:
+            self.assertEqual(server.load_config()['server']['port'], 5000)
+            self.assertEqual(server.load_config()['server']['port'], 5000)
+            self.assertEqual(safe_load.call_count, 1)
+
+            # Change file contents (size changes) -> reloads
+            cfg_file.write_text('server:\n  port: 5050\n  host: "0.0.0.0"\n')
+            self.assertEqual(server.load_config()['server']['port'], 5050)
+            self.assertEqual(safe_load.call_count, 2)
+
+            # Missing config file -> returns {}
+            cfg_file.unlink()
+            self.assertEqual(server.load_config(), {})
+
+            # Fallback candidate resolution
+            fallback = self.state / 'fallback.yaml'
+            fallback.write_text('display:\n  version: V3\n')
+            self.assertEqual(
+                config_loader.load_yaml_config(cfg_file, fallback)['display']['version'],
+                'V3',
+            )
+        self.patches[0].start()
+
+    def test_refresh_rate_error_falls_back_to_30_minutes(self):
+        with patch.object(server, 'calculate_refresh_rate', side_effect=RuntimeError('boom')):
+            resp = self.client.get('/refresh-rate')
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.json['refresh_minutes'], 30)
+
+    def test_display_bmp_returns_etag_refresh_header_and_304_skips_render(self):
+        first = self.client.get('/display.bmp?battery=74')
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers['X-Refresh-Minutes'], '30')
+        etag = first.headers['ETag']
+        self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+
+        # Matching If-None-Match skips home_edit.render and returns 304 + refresh header
+        with patch.object(home_edit, 'render', side_effect=AssertionError('should not render on 304')):
+            cached = self.client.get('/display.bmp?battery=74', headers={'If-None-Match': etag})
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(cached.data, b'')
+        self.assertEqual(cached.headers['ETag'], etag)
+        self.assertEqual(cached.headers['X-Refresh-Minutes'], '30')
+
+        # Weak ETag format also matches
+        with patch.object(home_edit, 'render', side_effect=AssertionError('should not render on weak match')):
+            weak = self.client.get('/display.bmp?battery=74', headers={'If-None-Match': f'W/{etag}'})
+        self.assertEqual(weak.status_code, 304)
+
+    def test_etag_ignores_clock_and_small_battery_jitter_but_invalidates_on_content_change(self):
+        r1 = self.client.get('/display.bmp?battery=74')
+        etag1 = r1.headers['ETag']
+
+        # Advancing clock by 30 minutes (same day) keeps ETag identical -> 304
+        later = datetime(2026, 11, 9, 18, 30)
+        class LaterClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return later
+
+        with patch.object(server, 'datetime', LaterClock):
+            r_later = self.client.get('/display.bmp?battery=71', headers={'If-None-Match': etag1})
+        self.assertEqual(r_later.status_code, 304)
+
+        # Crossing 5% battery bucket (74 -> 69) invalidates ETag -> 200
+        r_bat = self.client.get('/display.bmp?battery=69', headers={'If-None-Match': etag1})
+        self.assertEqual(r_bat.status_code, 200)
+        self.assertNotEqual(r_bat.headers['ETag'], etag1)
+
+        # Low battery (<= 10%) tracks 1% steps
+        r_low9 = self.client.get('/display.bmp?battery=9')
+        r_low8 = self.client.get('/display.bmp?battery=8', headers={'If-None-Match': r_low9.headers['ETag']})
+        self.assertEqual(r_low8.status_code, 200)
+
+        # Adding a reminder invalidates ETag -> 200
+        self.client.post('/overlay', json={'id': 'rem1', 'slot': 'banner', 'title': 'Buy milk', 'ttl_seconds': 3600})
+        r_rem = self.client.get('/display.bmp?battery=74', headers={'If-None-Match': etag1})
+        self.assertEqual(r_rem.status_code, 200)
+        self.assertNotEqual(r_rem.headers['ETag'], etag1)
+
+        # Weather change invalidates ETag -> 200
+        hotter = copy.deepcopy(WEATHER)
+        hotter['current']['temperature_2m'] = 65
+        with patch.object(server, 'get_weather', return_value=hotter):
+            r_wx = self.client.get('/display.bmp?battery=74', headers={'If-None-Match': r_rem.headers['ETag']})
+        self.assertEqual(r_wx.status_code, 200)
+
+    def test_dither_disabled_without_overlay_images_and_enabled_with_overlay_image(self):
+        seen_dithers = []
+        orig_convert = Image.Image.convert
+
+        def spy_convert(self_img, mode=None, *args, **kwargs):
+            if mode == '1' and 'dither' in kwargs:
+                seen_dithers.append(kwargs['dither'])
+            return orig_convert(self_img, mode, *args, **kwargs)
+
+        with patch.object(Image.Image, 'convert', spy_convert):
+            resp = self.client.get('/display.bmp')
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen_dithers, [Image.Dither.NONE])
+
+        # With an overlay image, Floyd-Steinberg dithering is enabled
+        seen_dithers.clear()
+        thumb = Image.new('RGB', (16, 16), 'gray')
+        buf = io.BytesIO()
+        thumb.save(buf, format='PNG')
+        self.client.post('/overlay', json={
+            'id': 'img-ov',
+            'slot': 'banner',
+            'title': 'Photo',
+            'image_b64': base64.b64encode(buf.getvalue()).decode(),
+            'ttl_seconds': 3600,
+        })
+        with patch.object(Image.Image, 'convert', spy_convert):
+            resp2 = self.client.get('/display.bmp')
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(seen_dithers, [Image.Dither.FLOYDSTEINBERG])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

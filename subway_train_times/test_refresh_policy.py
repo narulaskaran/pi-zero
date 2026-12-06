@@ -53,11 +53,10 @@ class RefreshPolicyTests(unittest.TestCase):
 
     def test_unknown_never_invokes_legacy_network_detector(self):
         now = datetime(2026, 11, 9, 12, tzinfo=server.NEW_YORK)
+        self.assertFalse(hasattr(server, "get_presence_detector"))
         with patch.object(server, "load_config", return_value={}), \
-             patch.object(server.SharedPresenceState, "read_state", side_effect=OSError()), \
-             patch.object(server, "get_presence_detector", side_effect=AssertionError("must not scan")) as detector:
+             patch.object(server.SharedPresenceState, "read_state", side_effect=OSError()):
             self.assertEqual(server.calculate_refresh_rate(now), 1800)
-            detector.assert_not_called()
 
     def test_legacy_interval_values_cannot_override_policy(self):
         config = {"refresh_rate": {
