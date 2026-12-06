@@ -11,9 +11,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 import art_catalog
 import home_edit
 import subway_server as server
-from test_home_edit import WEATHER
-
-OUT = Path('/opt/data/artifacts/eink/crowded-layout-refinement')
+from test_support import WEATHER, artifact_dir
 
 
 class WeekdayArtTests(unittest.TestCase):
@@ -77,7 +75,7 @@ class WeekdayArtTests(unittest.TestCase):
         self.assertEqual(len(art_catalog.catalog()), 7)
 
     def test_all_weekdays_through_real_bmp_route_all_reminder_states(self):
-        OUT.mkdir(parents=True, exist_ok=True)
+        out = artifact_dir('crowded-layout-refinement')
         empty_images = []
         client = server.app.test_client()
         for n in range(7):
@@ -100,7 +98,7 @@ class WeekdayArtTests(unittest.TestCase):
                     image = Image.open(io.BytesIO(response.data))
                     self.assertEqual((image.size, image.mode), ((800,480),'1'))
                     self.assertLess(len(response.data), 50000)
-                    image.save(OUT/f'{n}-{label}.png')
+                    image.save(out/f'{n}-{label}.png')
                     if label == 'empty':
                         empty_images.append(image.copy())
                         self.assertIsNone(ImageChops.invert(image.convert('L').crop((20,450,780,480))).getbbox())
@@ -120,7 +118,7 @@ class WeekdayArtTests(unittest.TestCase):
             x=(n%2)*800;y=(n//2)*500
             draw.text((x+20,y+3),art_catalog.catalog()[n]['day'],font=f,fill=0)
             sheet.paste(image.convert('RGB'),(x,y+20))
-        sheet.save(OUT/'all-weekdays.png')
+        sheet.save(out/'all-weekdays.png')
 
 
 if __name__ == '__main__':

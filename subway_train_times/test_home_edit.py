@@ -11,57 +11,13 @@ from unittest.mock import patch
 from PIL import Image, ImageChops
 import home_edit
 import subway_server as server
+from test_support import FieldNotesTestMixin, FixedDateTime, NOW, WEATHER, artifact_dir
 
 REAL_GET_WEATHER = server.get_weather
 REAL_GET_AIR_QUALITY = server.get_air_quality
-WEATHER = {
-    'current': {'temperature_2m': 53, 'apparent_temperature': 47, 'weather_code': 0},
-    'daily': {'time': ['2026-11-08', '2026-11-09', '2026-11-10'], 'temperature_2m_max': [61, 56, 57],
-              'temperature_2m_min': [46, 43, 42], 'precipitation_probability_max': [17, 4, 8],
-              'sunrise': ['2026-11-08T06:34', '2026-11-09T06:35', '2026-11-10T06:36'],
-              'sunset': ['2026-11-08T16:44', '2026-11-09T16:43', '2026-11-10T16:42']}}
-NOW = datetime(2026, 11, 9, 18, 0)
-ARTIFACTS = Path('/opt/data/artifacts/eink/crowded-layout-refinement')
 
 
-class FixedDateTime(datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return NOW
-
-
-class FieldNotesTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.state = Path(self.tmp.name)
-        self.patches = [patch.object(server, 'load_config', return_value={}),
-                        patch.object(server.overlay_store, 'OVERLAY_FILE', self.state / 'overlays.json'),
-                        patch.object(server.overlay_store, 'IMAGE_DIR', self.state / 'images'),
-                        patch.object(server, 'get_air_quality', return_value=37),
-                        patch.object(server, 'get_weather', return_value=WEATHER),
-                        patch.object(server, 'datetime', FixedDateTime),
-                        patch.object(server.overlay_store, '_now', return_value=NOW)]
-        for p in self.patches:
-            p.start()
-            self.addCleanup(p.stop)
-        self.client = server.app.test_client()
-
-    def post(self, id, slot='banner', title=None, text=None, priority=0, **kwargs):
-        body = {'id': id, 'slot': slot, 'title': title or id, 'text': text or 'Shared reminder text',
-                'priority': priority, 'ttl_seconds': 3600}
-        body.update(kwargs)
-        r = self.client.post('/overlay', json=body)
-        self.assertEqual(r.status_code, 201, r.data)
-        return r.json
-
-    def bitmap(self):
-        response = self.client.get('/display.bmp')
-        self.assertEqual(response.status_code, 200)
-        image = Image.open(io.BytesIO(response.data))
-        self.assertEqual((image.size, image.mode), ((800, 480), '1'))
-        return image
-
+class FieldNotesTests(FieldNotesTestMixin, unittest.TestCase):
     def test_status_version_and_refresh_contract(self):
         self.assertEqual(self.client.get('/status').json['renderer_version'], 'field-notes-2-weekday-art')
         self.assertEqual(self.client.get('/status').json['layout'], 'home_edit')
@@ -199,7 +155,7 @@ class FieldNotesTests(unittest.TestCase):
         self.assertEqual(home_edit.render(NOW, None, None).size, (800, 480))
 
     def test_real_bmp_route_proofs_all_requested_reminder_counts(self):
-        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        artifacts = artifact_dir('crowded-layout-refinement')
         states = {
             '0': [],
             '1': [{'title': 'Water the plants', 'text': 'Check soil moisture'}],
@@ -222,7 +178,7 @@ class FieldNotesTests(unittest.TestCase):
             self.assertEqual((raw_image.size, raw_image.mode), ((800, 480), '1'))
             image = raw_image.convert('L')
             self.assertEqual(response.mimetype, 'image/bmp')
-            (ARTIFACTS / f'{state}.bmp').write_bytes(response.data)
+            (artifacts / f'{state}.bmp').write_bytes(response.data)
             shown = min(4, len(records))
             if shown:
                 tops = row_tops[shown]
@@ -231,7 +187,7 @@ class FieldNotesTests(unittest.TestCase):
                     self.assertIsNotNone(ImageChops.invert(image.crop((50, y + 21, 770, y + 41))).getbbox(), (state, y, 'body'))
             if len(records) > shown:
                 self.assertIsNotNone(ImageChops.invert(image.crop((650, 450, 780, 478))).getbbox(), 'overflow label')
-            self.assertEqual(hashlib.sha256((ARTIFACTS / f'{state}.bmp').read_bytes()).hexdigest(), hashlib.sha256(response.data).hexdigest())
+            self.assertEqual(hashlib.sha256((artifacts / f'{state}.bmp').read_bytes()).hexdigest(), hashlib.sha256(response.data).hexdigest())
 
     def test_no_transit_fetch(self):
         with patch.object(server, 'get_subway', side_effect=AssertionError('transit forbidden'), create=True):

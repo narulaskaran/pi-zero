@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 from PIL import Image
 import home_edit
 import subway_server as server
-from test_home_edit import WEATHER, NOW, FixedDateTime
+from test_support import FixedDateTime, NOW, WEATHER
 
 
 class PowerOptimizationTests(unittest.TestCase):
@@ -170,23 +170,26 @@ class PowerOptimizationTests(unittest.TestCase):
             r_wx = self.client.get('/display.bmp?battery=74', headers={'If-None-Match': r_rem.headers['ETag']})
         self.assertEqual(r_wx.status_code, 200)
 
-    def test_dither_disabled_without_overlay_images_and_enabled_with_overlay_image(self):
-        seen_dithers = []
+    def test_canvas_never_dithered_and_overlay_images_dithered_in_isolation(self):
+        # Capture all convert('1', dither=...) calls paired with image size.
+        seen = []
         orig_convert = Image.Image.convert
 
         def spy_convert(self_img, mode=None, *args, **kwargs):
             if mode == '1' and 'dither' in kwargs:
-                seen_dithers.append(kwargs['dither'])
+                seen.append((self_img.size, kwargs['dither']))
             return orig_convert(self_img, mode, *args, **kwargs)
 
         with patch.object(Image.Image, 'convert', spy_convert):
             resp = self.client.get('/display.bmp')
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(seen_dithers, [Image.Dither.NONE])
+        self.assertEqual(seen, [((800, 480), Image.Dither.NONE)])
+        base_bmp = Image.open(io.BytesIO(resp.data))
 
-        # With an overlay image, Floyd-Steinberg dithering is enabled
-        seen_dithers.clear()
-        thumb = Image.new('RGB', (16, 16), 'gray')
+        # With a mid-gray overlay image, ONLY the small thumbnail is Floyd-Steinberg
+        # dithered; the full 800x480 canvas still uses Dither.NONE so text stays crisp.
+        seen.clear()
+        thumb = Image.new('L', (24, 24), 128)
         buf = io.BytesIO()
         thumb.save(buf, format='PNG')
         self.client.post('/overlay', json={
@@ -199,7 +202,34 @@ class PowerOptimizationTests(unittest.TestCase):
         with patch.object(Image.Image, 'convert', spy_convert):
             resp2 = self.client.get('/display.bmp')
         self.assertEqual(resp2.status_code, 200)
-        self.assertEqual(seen_dithers, [Image.Dither.FLOYDSTEINBERG])
+        self.assertIn(((24, 24), Image.Dither.FLOYDSTEINBERG), seen)
+        self.assertIn(((800, 480), Image.Dither.NONE), seen)
+        self.assertNotIn(((800, 480), Image.Dither.FLOYDSTEINBERG), seen)
+
+        # Thumbnail region contains dithered mix of black & white pixels, while header
+        # text outside the reminder area is completely untouched.
+        with_img = Image.open(io.BytesIO(resp2.data))
+        thumb_vals = set(with_img.crop((28, 399, 52, 423)).get_flattened_data())
+        self.assertEqual(thumb_vals, {0, 255})
+        self.assertEqual(
+            base_bmp.crop((0, 0, 800, 54)).tobytes(),
+            with_img.crop((0, 0, 800, 54)).tobytes(),
+        )
+
+    def test_native_mono_text_medium_font_and_png_mono_preview(self):
+        # IBMPlexMono-Medium.ttf is selected when weight >= 500
+        self.assertEqual(home_edit.font(16, 'mono', weight=400).getname(), ('IBM Plex Mono', 'Regular'))
+        self.assertEqual(home_edit.font(16, 'mono', weight=500).getname(), ('IBM Plex Mono', 'Medium'))
+
+        # Rendered canvas has strictly binary pixels (no anti-aliased gray fringes)
+        rendered = home_edit.render(NOW, WEATHER, aqi=37, battery_percent=74)
+        self.assertEqual(set(rendered.get_flattened_data()), {0, 255})
+
+        # /display.png?mono=1 returns a 1-bit PNG matching /display.bmp pixel-for-pixel
+        bmp = Image.open(io.BytesIO(self.client.get('/display.bmp').data))
+        png_mono = Image.open(io.BytesIO(self.client.get('/display.png?mono=1').data))
+        self.assertEqual((png_mono.size, png_mono.mode), ((800, 480), '1'))
+        self.assertEqual(png_mono.tobytes(), bmp.tobytes())
 
 
 if __name__ == '__main__':

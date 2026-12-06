@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 import home_edit
 import subway_server as server
-from test_home_edit import WEATHER, NOW, FixedDateTime
+from test_support import FixedDateTime, NOW, WEATHER, artifact_dir
 
 
 class ConditionLayoutTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class ConditionLayoutTests(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         image=Image.open(io.BytesIO(response.data))
         self.assertEqual((image.size,image.mode),((800,480),'1'))
-        image.save('/opt/data/artifacts/eink/field-notes-deploy/label-fit-preview.png')
+        image.save(artifact_dir('field-notes-deploy') / 'label-fit-preview.png')
 
 
 if __name__=='__main__':unittest.main()
