@@ -266,6 +266,7 @@ def _compute_display_etag(now, weather, aqi, fullscreen, reminders, battery_perc
 
     payload = {
         "v": RENDERER_VERSION,
+        "render": "mono-ft-v1",
         "date": local_now.date().isoformat(),
         "art": art_sha,
         "temp": home_edit._degree(current.get("temperature_2m")),
@@ -295,13 +296,6 @@ def _etag_matches(if_none_match, etag):
         if candidate == "*" or candidate == etag:
             return True
     return False
-
-
-def _has_grayscale_overlay_image(fullscreen, reminders):
-    """True when active overlays include an external image that benefits from dithering."""
-    if fullscreen:
-        return bool(fullscreen.get("_image_path"))
-    return any(r.get("_image_path") for r in reminders[:4])
 
 
 def _refresh_minutes_safe():
@@ -483,15 +477,10 @@ def serve_bmp():
 
     img = _render_display_data(now, weather, aqi, fullscreen, reminders, battery_percent=battery_param)
 
-    # Convert to 1-bit B&W (~48KB). Weekday artwork is already pre-dithered in
-    # art_catalog, so only run Floyd-Steinberg dithering when an external
-    # grayscale overlay image is active.
-    dither = (
-        Image.Dither.FLOYDSTEINBERG
-        if _has_grayscale_overlay_image(fullscreen, reminders)
-        else Image.Dither.NONE
-    )
-    img = img.convert("1", dither=dither)
+    # Convert to 1-bit B&W (~48KB) without whole-canvas dithering: text uses
+    # FreeType 1-bit monochrome rasterization, weekday art is pre-binarized in
+    # art_catalog, and overlay images are dithered in isolation in home_edit.
+    img = img.convert("1", dither=Image.Dither.NONE)
 
     b = io.BytesIO()
     img.save(b, "BMP")
@@ -505,8 +494,8 @@ def serve_bmp():
 @app.route("/display.png")
 def serve_png():
     img = generate_image()
-    # Optional: convert PNG to 1-bit too if you want to preview the exact look
-    # img = img.convert("1")
+    if request.args.get("mono", "").lower() in ("1", "true", "yes"):
+        img = img.convert("1", dither=Image.Dither.NONE)
     b = io.BytesIO()
     img.save(b, "PNG")
     b.seek(0)

@@ -2,11 +2,12 @@
 import io
 import unittest
 from PIL import Image, ImageChops
-from test_home_edit import FieldNotesTests
+from test_support import FieldNotesTestMixin, artifact_dir
 
 
-class BatteryHeaderTests(FieldNotesTests):
+class BatteryHeaderTests(FieldNotesTestMixin, unittest.TestCase):
     def test_battery_header_all_reminder_states(self):
+        out = artifact_dir('battery-header')
         for count in (0, 1, 2, 3, 4, 7):
             for i in range(count):
                 self.post(f'row{i}')
@@ -23,8 +24,8 @@ class BatteryHeaderTests(FieldNotesTests):
             for value in ('-1', '101', 'bad'):
                 invalid = Image.open(io.BytesIO(self.client.get(f'/display.bmp?battery={value}').data)).convert('L')
                 self.assertIsNone(ImageChops.difference(baseline, invalid).getbbox())
-            baseline.save(f'/opt/data/artifacts/eink/battery-header/state-{count}-no-reading.png')
-        Image.open(io.BytesIO(self.client.get('/display.bmp?battery=73').data)).save('/opt/data/artifacts/eink/battery-header/crowded.png')
+            baseline.save(out / f'state-{count}-no-reading.png')
+        Image.open(io.BytesIO(self.client.get('/display.bmp?battery=73').data)).save(out / 'crowded.png')
         self.client.delete('/overlay')
 
 

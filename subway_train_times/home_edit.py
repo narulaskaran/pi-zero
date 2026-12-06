@@ -16,14 +16,31 @@ REGIONS = {'sidebar': (415, 78, 774, 343), 'banner': (26, 365, 774, 472),
 
 @lru_cache(maxsize=64)
 def font(size, face='sans', scale=SCALE, weight=400):
-    name = 'IBMPlexMono.ttf' if face == 'mono' else 'IBMPlexSans.ttf'
-    f = ImageFont.truetype(str(ROOT / 'fonts' / name), int(size * scale))
-    if face == 'sans':
-        try:
-            f.set_variation_by_axes([weight, 100])
-        except (AttributeError, OSError, ValueError):
-            pass
+    if face == 'mono':
+        preferred = ROOT / 'fonts' / ('IBMPlexMono-Medium.ttf' if weight >= 500 else 'IBMPlexMono.ttf')
+        path = preferred if preferred.exists() else ROOT / 'fonts' / 'IBMPlexMono.ttf'
+        return ImageFont.truetype(str(path), int(size * scale))
+    f = ImageFont.truetype(str(ROOT / 'fonts' / 'IBMPlexSans.ttf'), int(size * scale))
+    try:
+        f.set_variation_by_axes([weight, 100])
+    except (AttributeError, OSError, ValueError):
+        pass
     return f
+
+
+def _mono_draw(im):
+    """Return an ImageDraw using FreeType's native 1-bit monochrome text rasterizer."""
+    d = ImageDraw.Draw(im)
+    d.fontmode = '1'
+    return d
+
+
+def _dither_image(path, max_size):
+    """Load, resize, and Floyd-Steinberg dither an external image in isolation."""
+    with Image.open(path) as src:
+        image = src.convert('L')
+    image.thumbnail(max_size, Image.Resampling.LANCZOS)
+    return image.convert('1', dither=Image.Dither.FLOYDSTEINBERG).convert('L')
 
 
 def _fit_text(draw, value, f, max_width, marker='...'):
@@ -155,9 +172,7 @@ def _reminder_line(d, im, reminder, y, width, title_size=18, body_size=15):
     x = 50
     if thumb:
         try:
-            with Image.open(thumb) as src:
-                image = src.convert('L')
-            image.thumbnail((32, 32), Image.Resampling.LANCZOS)
+            image = _dither_image(thumb, (32, 32))
             im.paste(image, (28, y + 1))
             x = 72
         except (OSError, ValueError):
@@ -166,7 +181,7 @@ def _reminder_line(d, im, reminder, y, width, title_size=18, body_size=15):
     has_title = bool(reminder.get('title'))
     title = reminder.get('title') or reminder.get('text') or ''
     text = reminder.get('text') or '' if has_title else ''
-    for offset, value, size, weight in ((0, title, title_size, 560), (21, text, body_size, 400)):
+    for offset, value, size, weight in ((0, title, title_size, 560), (21, text, body_size, 440)):
         if not value:
             continue
         f = font(size, 'mono' if offset == 0 else 'sans', weight=weight)
@@ -194,7 +209,7 @@ def render(now, weather, aqi=None, battery_percent=None, has_sidebar=False, remi
     # Three items use three rows (not a compressed four-row grid); overflow stays explicit.
     split = ({1: 390, 2: 350, 3: 310}.get(count, 270) if populated else 468)
     im = Image.new('L', (800, 480), 255)
-    d = ImageDraw.Draw(im)
+    d = _mono_draw(im)
     dy = 0 if populated else 65
     current = (weather or {}).get('current', {})
     temp = _degree(current.get('temperature_2m'))
@@ -213,28 +228,28 @@ def render(now, weather, aqi=None, battery_percent=None, has_sidebar=False, remi
     today_rain = f'{rain}%' if rain is not None else '--'
     air_value = _number(aqi)
     air_label = str(air_value) if air_value is not None else '--'
-    _text(d, 28, 18, now.strftime('%a %d %b').upper(), 17, 'mono')
-    _text(d, 772, 18, 'NEW YORK', 16, 'mono', anchor='ra')
+    _text(d, 28, 18, now.strftime('%a %d %b').upper(), 17, 'mono', weight=500)
+    _text(d, 772, 18, 'NEW YORK', 16, 'mono', anchor='ra', weight=500)
     # Image-generation time, not a ticking clock or upstream weather observation.
     updated = now.strftime('%I:%M %p').lstrip('0')
-    _text(d, 400, 36, f'UPDATED {updated} ET', 14, 'mono', anchor='ma')
+    _text(d, 400, 36, f'UPDATED {updated} ET', 14, 'mono', anchor='ma', weight=500)
     _line(d, [(28, 54), (772, 54)])
     temp_size = 78
     while temp_size > 40 and d.textlength(temp, font=font(temp_size, 'sans', weight=560)) > 155:
         temp_size -= 1
     _text(d, 27, 64 + dy, temp, temp_size, 'sans', weight=560)
     condition_size = 29
-    while condition_size > 17 and d.textlength(condition, font=font(condition_size, 'mono')) > 190:
+    while condition_size > 17 and d.textlength(condition, font=font(condition_size, 'mono', weight=500)) > 190:
         condition_size -= 1
-    _text(d, 186, 87 + dy, condition, condition_size, 'mono', max_width=190)
-    _text(d, 187, 132 + dy, f'Feels like {feels}', 17, 'sans', max_width=188)
-    _text(d, 29, 184 + dy, 'Today', 16, 'mono')
+    _text(d, 186, 87 + dy, condition, condition_size, 'mono', max_width=190, weight=500)
+    _text(d, 187, 132 + dy, f'Feels like {feels}', 17, 'sans', max_width=188, weight=520)
+    _text(d, 29, 184 + dy, 'Today', 16, 'mono', weight=500)
     _text(d, 159, 180 + dy, f'{hi} / {lo}', 24, 'sans', max_width=210, weight=560)
-    _text(d, 29, (216 if count >= 3 else 224) + dy, f'Rain {today_rain}   ·   AQI {air_label}', 17, 'mono', max_width=335)
+    _text(d, 29, (216 if count >= 3 else 224) + dy, f'Rain {today_rain}   ·   AQI {air_label}', 17, 'mono', max_width=335, weight=500)
     art_box = (386, 87, 369, 338) if not populated else (418, 69, 354, split - 112)
     caption = _place_art(im, art_box, now)
     if art_box[3] > 0:
-        _text(d, art_box[0] + 3, 434 if not populated else split - 34, caption, 12, 'mono', max_width=art_box[2] - 6)
+        _text(d, art_box[0] + 3, 433 if not populated else split - 34, caption, 13, 'mono', max_width=art_box[2] - 6, weight=500)
 
     if populated:
         _line(d, [(28, split), (772, split)])
@@ -250,10 +265,10 @@ def render(now, weather, aqi=None, battery_percent=None, has_sidebar=False, remi
                 _line(d, [(28, y - 5), (772, y - 5)], 1)
             _reminder_line(d, im, reminder, y, 772, 18, 15 if count <= 3 else 14)
         if count > shown:
-            _text(d, 772, 461, f'+{count - shown} MORE', 12, 'mono', anchor='ra')
+            _text(d, 772, 461, f'+{count - shown} MORE', 13, 'mono', anchor='ra', weight=500)
 
     if battery_percent is not None:
-        _text(d, 400, 18, f'BATTERY {battery_percent}%', 16, 'mono', anchor='ma')
+        _text(d, 400, 18, f'BATTERY {battery_percent}%', 16, 'mono', anchor='ma', weight=500)
     return im
 
 
@@ -290,14 +305,12 @@ def _fit_lines(d, text, size, face, width, max_lines, weight=400):
 
 def draw_overlay(im, overlay, image_path=None):
     """Draw a title and body (and optional image) in the requested overlay slot."""
-    d = ImageDraw.Draw(im)
+    d = _mono_draw(im)
     x0, y0, x1, y1 = REGIONS[overlay['slot']]
     d.rectangle((x0, y0, x1 - 1, y1 - 1), fill=255)
     x, y, width = x0 + 8, y0 + 8, x1 - x0 - 16
     if image_path:
-        with Image.open(image_path) as source:
-            art = source.convert('L')
-        art.thumbnail((width, (y1 - y0) // 3), Image.Resampling.LANCZOS)
+        art = _dither_image(image_path, (width, (y1 - y0) // 3))
         im.paste(art, (x, y))
         y += art.height + 6
     title = overlay.get('title') or ''
@@ -310,7 +323,7 @@ def draw_overlay(im, overlay, image_path=None):
         y += size + 7
     body_size = 18 if overlay['slot'] != 'fullscreen' else 25
     max_lines = max(1, (y1 - 8 - y) // (body_size + 5))
-    f, lines = _fit_lines(d, body, body_size, 'sans', width, max_lines)
+    f, lines = _fit_lines(d, body, body_size, 'sans', width, max_lines, 500)
     for line in lines:
         d.text((x, y), line, font=f, fill=0)
         y += body_size + 5
