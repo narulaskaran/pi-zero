@@ -1,34 +1,39 @@
 /**
- * reTerminal E1001 Subway Display (Stable)
- * Logic: Fetches a 1-bit dithered image that LOOKS like grayscale.
- * Features: Dynamic refresh rate, battery monitoring, OTA updates
+ * reTerminal E1001 Display Firmware
+ * Logic: Fetches a 1-bit BMP image from the Pi server with conditional ETag caching.
+ * Features: Dynamic refresh rate, calibrated LiPo battery monitoring, fast RTC Wi-Fi
+ *           reconnect, exponential failure backoff, button-gated OTA updates.
  */
 
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <GxEPD2_BW.h>
 #include <ArduinoOTA.h>
+#include <math.h>
 
 // ==================== CONFIGURATION ====================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
-const char* OTA_HOSTNAME   = "reterminal-display";
+const char* OTA_HOSTNAME  = "reterminal-display";
 
-const int DEFAULT_SLEEP_MINUTES = 1;  // Default 1 minute
+const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
+const int BACKOFF_MINUTES[] = {1, 2, 4, 8, 16, 30};  // Consecutive failure backoff (capped at 30)
+const int BACKOFF_STEPS = sizeof(BACKOFF_MINUTES) / sizeof(BACKOFF_MINUTES[0]);
 
 // Battery monitoring - reTerminal E1001 specific
-const int BATTERY_ENABLE_PIN = 21;    // GPIO21: VBAT ENABLE (must set HIGH before reading)
-const int BATTERY_ADC_PIN    = 1;     // GPIO1:  VBAT ADC
+const int BATTERY_ENABLE_PIN = 21;        // GPIO21: VBAT ENABLE (set HIGH only while sampling)
+const int BATTERY_ADC_PIN    = 1;         // GPIO1:  VBAT ADC
 const float VOLTAGE_DIVIDER_RATIO = 2.0;  // Two 10kΩ resistors on board
 
+// OTA only opens on manual green-button wakes (skipped on timer wakes to save battery)
 const bool OTA_ENABLED = true;
 const int OTA_WAIT_SECONDS = 10;
 
 // Button wakeup - reTerminal E1001 has 3 buttons:
 //   GPIO3 = Green button, GPIO4 = Right white, GPIO5 = Left white
 // All are INPUT_PULLUP, active LOW (pressed = LOW)
-const int BUTTON_PIN = 3;             // Green button = GPIO3
+const int BUTTON_PIN = 3;                 // Green button = GPIO3
 const bool BUTTON_WAKEUP_ENABLED = true;
 // =======================================================
 
@@ -47,7 +52,7 @@ const bool BUTTON_WAKEUP_ENABLED = true;
 #define GxEPD2_DISPLAY_CLASS GxEPD2_BW
 #define GxEPD2_DRIVER_CLASS GxEPD2_750_GDEY075T7
 
-#define MAX_DISPLAY_BUFFER_SIZE 16000
+#define MAX_DISPLAY_BUFFER_SIZE 48000
 #define MAX_HEIGHT(EPD) (EPD::HEIGHT <= MAX_DISPLAY_BUFFER_SIZE / (EPD::WIDTH / 8) \
     ? EPD::HEIGHT : MAX_DISPLAY_BUFFER_SIZE / (EPD::WIDTH / 8))
 
@@ -55,55 +60,156 @@ SPIClass hspi(HSPI);
 GxEPD2_DISPLAY_CLASS<GxEPD2_DRIVER_CLASS, MAX_HEIGHT(GxEPD2_DRIVER_CLASS)>
     display(GxEPD2_DRIVER_CLASS(EPD_CS_PIN, EPD_DC_PIN, EPD_RES_PIN, EPD_BUSY_PIN));
 
+// ==================== RTC STATE (survives deep sleep) ====================
+RTC_DATA_ATTR uint8_t consecutiveFailures = 0;
+RTC_DATA_ATTR char lastEtag[64] = "";
+
+// Cached Wi-Fi parameters to skip full channel scan + DHCP on subsequent wakes
+RTC_DATA_ATTR bool rtcWifiValid = false;
+RTC_DATA_ATTR uint8_t rtcBssid[6] = {0};
+RTC_DATA_ATTR int32_t rtcChannel = 0;
+RTC_DATA_ATTR uint32_t rtcIp = 0;
+RTC_DATA_ATTR uint32_t rtcGateway = 0;
+RTC_DATA_ATTR uint32_t rtcSubnet = 0;
+RTC_DATA_ATTR uint32_t rtcDns1 = 0;
+RTC_DATA_ATTR uint32_t rtcDns2 = 0;
+
 // ==================== HELPER FUNCTIONS ====================
 /**
- * Read battery percentage from the reTerminal E1001's internal circuit.
+ * Convert resting 1S LiPo voltage to state-of-charge percentage using a
+ * piecewise-linear discharge curve.
+ */
+float voltageToLiPoPercent(float voltage) {
+    static const float volts[] = {3.30f, 3.55f, 3.70f, 3.77f, 3.85f, 3.95f, 4.06f, 4.20f};
+    static const float pcts[]  = {  0.0f,  5.0f, 20.0f, 40.0f, 60.0f, 80.0f, 90.0f, 100.0f};
+    static const int n = sizeof(volts) / sizeof(volts[0]);
+
+    if (voltage <= volts[0]) return 0.0f;
+    if (voltage >= volts[n - 1]) return 100.0f;
+
+    for (int i = 0; i < n - 1; i++) {
+        if (voltage <= volts[i + 1]) {
+            float t = (voltage - volts[i]) / (volts[i + 1] - volts[i]);
+            return pcts[i] + t * (pcts[i + 1] - pcts[i]);
+        }
+    }
+    return 100.0f;
+}
+
+/**
+ * Read battery percentage from the reTerminal E1001's internal voltage divider.
  *
- * CRITICAL: GPIO21 must be set HIGH to enable the battery voltage divider
- * before reading the ADC on GPIO1. Without this, you read garbage.
- * The ADC also needs 11dB attenuation to measure voltages above 1.1V.
+ * Call BEFORE starting Wi-Fi so the measurement reflects resting cell voltage
+ * without RF transmit sag or ADC noise. Uses ESP32-S3 factory eFuse calibration
+ * via analogReadMilliVolts() and turns GPIO21 back LOW immediately afterward.
  */
 float readBatteryPercentage() {
-    // Step 1: Enable battery voltage measurement circuit
+    // Step 1: Enable battery voltage divider
     pinMode(BATTERY_ENABLE_PIN, OUTPUT);
     digitalWrite(BATTERY_ENABLE_PIN, HIGH);
-    delay(200);  // Wait for voltage to stabilize (per Seeed's ESPHome config)
+    delay(200);  // Wait for divider + RC filter to stabilize (per Seeed's ESPHome config)
 
-    // Step 2: Configure ADC attenuation for voltage range up to ~3.3V
+    // Step 2: Configure ADC attenuation for 0–3.1V calibrated range
     analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
 
-    // Step 3: Take multiple readings and average for stability
-    long total = 0;
+    // Discard first sample after enabling divider / configuring attenuation
+    (void)analogReadMilliVolts(BATTERY_ADC_PIN);
+    delay(5);
+
+    // Step 3: Average factory-calibrated millivolt readings
+    uint32_t totalMv = 0;
     const int samples = 16;
     for (int i = 0; i < samples; i++) {
-        total += analogRead(BATTERY_ADC_PIN);
+        totalMv += analogReadMilliVolts(BATTERY_ADC_PIN);
         delay(5);
     }
-    int rawValue = total / samples;
 
-    // Step 4: Convert to actual battery voltage
-    // ESP32-S3 ADC: 12-bit (0-4095), reference ~3.3V at 11dB attenuation
-    // Voltage divider on board halves the battery voltage, so multiply by 2.0
-    float voltage = (rawValue / 4095.0) * 3.3 * VOLTAGE_DIVIDER_RATIO;
+    // Step 4: Disable voltage divider immediately to prevent ~210 uA current leak
+    digitalWrite(BATTERY_ENABLE_PIN, LOW);
 
-    Serial1.printf("Battery ADC raw: %d, voltage: %.2fV\n", rawValue, voltage);
+    // Step 5: Compute actual battery voltage and map to LiPo percentage
+    float adcMv = (float)totalMv / samples;
+    float voltage = (adcMv / 1000.0f) * VOLTAGE_DIVIDER_RATIO;
+    float percentage = voltageToLiPoPercent(voltage);
 
-    // Step 5: Convert voltage to percentage (Li-ion: 3.0V empty, 4.2V full)
-    float minVoltage = 3.0;
-    float maxVoltage = 4.2;
-    float percentage = ((voltage - minVoltage) / (maxVoltage - minVoltage)) * 100.0;
-
-    // Clamp to 0-100 range
-    if (percentage < 0) percentage = 0;
-    if (percentage > 100) percentage = 100;
-
-    // Optional: disable battery measurement to save a tiny bit of power
-    // digitalWrite(BATTERY_ENABLE_PIN, LOW);
-
+    Serial1.printf("Battery ADC: %.1f mV, voltage: %.2fV -> %.0f%%\n", adcMv, voltage, percentage);
     return percentage;
 }
 
-int getRefreshRate() {
+bool waitForWiFi(unsigned long timeoutMs) {
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+        delay(25);
+    }
+    return WiFi.status() == WL_CONNECTED;
+}
+
+bool connectWiFi(bool& usedFastCache) {
+    usedFastCache = false;
+    WiFi.mode(WIFI_STA);
+    WiFi.persistent(false);  // Don't write WiFi config to flash every boot (saves flash wear)
+
+    // Fast path: reuse cached BSSID, channel, and static IP to skip full scan + DHCP
+    if (rtcWifiValid) {
+        Serial1.printf("Fast-reconnecting WiFi (ch %d)...\n", rtcChannel);
+        WiFi.config(IPAddress(rtcIp), IPAddress(rtcGateway), IPAddress(rtcSubnet),
+                    IPAddress(rtcDns1), IPAddress(rtcDns2));
+        WiFi.begin(WIFI_SSID, WIFI_PASSWORD, rtcChannel, rtcBssid, true);
+        if (waitForWiFi(3500)) {
+            usedFastCache = true;
+            Serial1.printf("Fast WiFi connected in %lu ms (RSSI: %d dBm)\n", millis(), WiFi.RSSI());
+            return true;
+        }
+        Serial1.println("Fast WiFi failed; falling back to full scan + DHCP");
+        rtcWifiValid = false;
+        WiFi.disconnect(false);
+        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+    }
+
+    // Full scan + DHCP fallback
+    Serial1.print("Connecting to WiFi...");
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    if (waitForWiFi(10000)) {
+        Serial1.printf("\nConnected! (RSSI: %d dBm)\n", WiFi.RSSI());
+        const uint8_t* bssid = WiFi.BSSID();
+        if (bssid != nullptr) {
+            memcpy(rtcBssid, bssid, 6);
+            rtcChannel = WiFi.channel();
+            rtcIp = (uint32_t)WiFi.localIP();
+            rtcGateway = (uint32_t)WiFi.gatewayIP();
+            rtcSubnet = (uint32_t)WiFi.subnetMask();
+            rtcDns1 = (uint32_t)WiFi.dnsIP(0);
+            rtcDns2 = (uint32_t)WiFi.dnsIP(1);
+            rtcWifiValid = (rtcIp != 0 && rtcChannel > 0);
+        }
+        return true;
+    }
+
+    Serial1.println("\nWiFi connection failed");
+    return false;
+}
+
+void shutdownWiFi() {
+    if (WiFi.getMode() != WIFI_OFF) {
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+    }
+}
+
+int parseRefreshHeader(HTTPClient& http) {
+    String hdr = http.header("X-Refresh-Minutes");
+    hdr.trim();
+    if (hdr.length() > 0) {
+        int rate = hdr.toInt();
+        if (rate > 0 && rate <= 1440) {
+            return rate;
+        }
+    }
+    return -1;
+}
+
+// Fallback for older servers that don't send X-Refresh-Minutes on /display.bmp
+int getRefreshRateFallback() {
     if (WiFi.status() != WL_CONNECTED) {
         return DEFAULT_SLEEP_MINUTES;
     }
@@ -118,18 +224,15 @@ int getRefreshRate() {
 
     if (httpCode == 200) {
         String payload = http.getString();
-
-        // Parse JSON response: {"refresh_minutes": 1, "reason": "device_present"}
         int startIdx = payload.indexOf("\"refresh_minutes\":");
         if (startIdx != -1) {
-            startIdx += 18; // Skip past the key
+            startIdx += 18;
             int endIdx = payload.indexOf(',', startIdx);
             if (endIdx == -1) endIdx = payload.indexOf('}', startIdx);
 
             String rateStr = payload.substring(startIdx, endIdx);
             rateStr.trim();
             int rate = rateStr.toInt();
-
             if (rate > 0 && rate <= 1440) {
                 refreshMinutes = rate;
             }
@@ -138,6 +241,22 @@ int getRefreshRate() {
 
     http.end();
     return refreshMinutes;
+}
+
+int nextFailureBackoffMinutes() {
+    int idx = min((int)consecutiveFailures, BACKOFF_STEPS - 1);
+    int minutes = BACKOFF_MINUTES[idx];
+    if (consecutiveFailures < BACKOFF_STEPS - 1) {
+        consecutiveFailures++;
+    }
+    return minutes;
+}
+
+void saveEtag(const String& etag) {
+    if (etag.length() > 0 && etag.length() < sizeof(lastEtag)) {
+        strncpy(lastEtag, etag.c_str(), sizeof(lastEtag) - 1);
+        lastEtag[sizeof(lastEtag) - 1] = '\0';
+    }
 }
 
 void setupOTA() {
@@ -167,183 +286,222 @@ void setupOTA() {
     ArduinoOTA.begin();
 }
 
+void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
+    shutdownWiFi();
+    digitalWrite(BATTERY_ENABLE_PIN, LOW);
+    digitalWrite(LED_PIN, HIGH);  // LED OFF
+
+    // Only hibernate/release SPI if we actually woke the e-ink panel this cycle
+    if (displayInitialized) {
+        display.hibernate();
+        hspi.end();
+    }
+
+    esp_sleep_enable_timer_wakeup((uint64_t)sleepMinutes * 60ULL * 1000000ULL);
+    if (BUTTON_WAKEUP_ENABLED) {
+        esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, LOW);
+    }
+
+    Serial1.printf("Cycle took %lu ms total | Sleeping %d min\n", millis(), sleepMinutes);
+    Serial1.flush();
+    esp_deep_sleep_start();
+}
+
 // ==================== MAIN LOGIC ====================
 void setup() {
+    // 80 MHz is the lowest ESP32-S3 clock supporting Wi-Fi; cuts active MCU draw
+    // with no visible impact (refresh is bottlenecked by the e-ink panel).
+    setCpuFrequencyMhz(80);
+
     Serial1.begin(115200, SERIAL_8N1, SERIAL_RX, SERIAL_TX);
+
+    // Check wakeup reason before touching LED or peripherals
+    esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+    bool isButtonWake = (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0);
+    bool isTimerWake  = (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER);
+
+    // Keep LED off on silent timer wakes; light it for button wakes and initial boot
     pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW); // LED ON
+    digitalWrite(LED_PIN, isTimerWake ? HIGH : LOW);
 
     // Setup button as input (active LOW with internal pull-up)
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-    // Check wakeup reason
-    esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-    if (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
-        Serial1.println("Woke up by GREEN BUTTON press - manual refresh!");
-    } else if (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER) {
+    if (isButtonWake) {
+        Serial1.println("Woke up by GREEN BUTTON press - manual refresh + OTA window!");
+    } else if (isTimerWake) {
         Serial1.println("Woke up by timer");
     } else {
         Serial1.println("Initial boot (not from deep sleep)");
     }
 
-    // Init Display
+    // Measure resting battery voltage BEFORE turning on Wi-Fi
+    float batteryPct = -1;
+    if (BATTERY_ADC_PIN != -1) {
+        batteryPct = readBatteryPercentage();
+    }
+
+    int sleepMinutes = DEFAULT_SLEEP_MINUTES;
+    bool displayInitialized = false;
+    bool usedFastWifi = false;
+
+    if (!connectWiFi(usedFastWifi)) {
+        sleepMinutes = nextFailureBackoffMinutes();
+        Serial1.printf("WiFi failed - backing off for %d min (streak=%u)\n",
+                       sleepMinutes, consecutiveFailures);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    // Only open the OTA wait window on manual button wakes
+    if (OTA_ENABLED && isButtonWake) {
+        setupOTA();
+        Serial1.printf("OTA enabled. Waiting %d seconds...\n", OTA_WAIT_SECONDS);
+        unsigned long startTime = millis();
+        while (millis() - startTime < (unsigned long)(OTA_WAIT_SECONDS * 1000)) {
+            ArduinoOTA.handle();
+            delay(100);
+        }
+    }
+
+    // Single combined request: fetches image (or 304) + X-Refresh-Minutes + ETag
+    HTTPClient http;
+    String displayUrl = String(PI_SERVER_URL) + "/display.bmp";
+    if (batteryPct >= 0) {
+        displayUrl += "?battery=" + String((int)roundf(batteryPct));
+    }
+
+    Serial1.print("Fetching: ");
+    Serial1.println(displayUrl);
+
+    http.begin(displayUrl);
+    http.setTimeout(10000);
+
+    const char* headerKeys[] = {"ETag", "X-Refresh-Minutes"};
+    http.collectHeaders(headerKeys, 2);
+
+    // Send cached ETag on timer wakes so unchanged screens skip download + redraw.
+    // Manual button wakes omit If-None-Match to always force a fresh render.
+    if (!isButtonWake && lastEtag[0] != '\0') {
+        http.addHeader("If-None-Match", lastEtag);
+    }
+
+    int httpCode = http.GET();
+    Serial1.printf("HTTP Response: %d\n", httpCode);
+
+    if (httpCode == 304) {
+        int headerRate = parseRefreshHeader(http);
+        String newEtag = http.header("ETag");
+        http.end();
+
+        sleepMinutes = (headerRate > 0) ? headerRate : getRefreshRateFallback();
+        saveEtag(newEtag);
+        consecutiveFailures = 0;
+
+        Serial1.printf("Display unchanged (304 Not Modified) | Refresh: %d min\n", sleepMinutes);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    if (httpCode != 200) {
+        http.end();
+        // If fast-cached IP failed to reach the server, force fresh DHCP next wake
+        if (usedFastWifi && httpCode <= 0) {
+            rtcWifiValid = false;
+        }
+        sleepMinutes = nextFailureBackoffMinutes();
+        Serial1.printf("ERROR: HTTP request failed (%d) - backing off for %d min (streak=%u)\n",
+                       httpCode, sleepMinutes, consecutiveFailures);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    int headerRate = parseRefreshHeader(http);
+    String newEtag = http.header("ETag");
+    int len = http.getSize();
+    Serial1.printf("Image size: %d bytes\n", len);
+
+    if (len <= 0 || len >= 60000) {
+        http.end();
+        sleepMinutes = nextFailureBackoffMinutes();
+        Serial1.printf("ERROR: Invalid image size (%d) - backing off for %d min\n", len, sleepMinutes);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    uint8_t* buffer = (uint8_t*)malloc(len);
+    if (!buffer) {
+        http.end();
+        sleepMinutes = nextFailureBackoffMinutes();
+        Serial1.printf("ERROR: Buffer allocation failed - backing off for %d min\n", sleepMinutes);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    WiFiClient* stream = http.getStreamPtr();
+    int bytesRead = 0;
+    unsigned long readStart = millis();
+    const unsigned long READ_TIMEOUT_MS = 15000;
+    while (bytesRead < len && (millis() - readStart) < READ_TIMEOUT_MS) {
+        int available = stream->available();
+        if (available > 0) {
+            int toRead = min(available, len - bytesRead);
+            size_t n = stream->readBytes(buffer + bytesRead, toRead);
+            bytesRead += (int)n;
+        } else {
+            delay(10);
+        }
+    }
+    http.end();
+
+    if (bytesRead < len) {
+        free(buffer);
+        sleepMinutes = nextFailureBackoffMinutes();
+        Serial1.printf("WARNING: Only read %d/%d bytes (timeout) - backing off for %d min\n",
+                       bytesRead, len, sleepMinutes);
+        enterDeepSleep(sleepMinutes, false);
+    }
+
+    Serial1.printf("Data read complete (%d bytes in %lums)\n", bytesRead, millis() - readStart);
+    sleepMinutes = (headerRate > 0) ? headerRate : getRefreshRateFallback();
+
+    // Shut Wi-Fi OFF before waking or refreshing the e-ink panel (saves ~5-10s of radio draw)
+    shutdownWiFi();
+
+    // Deferred display init: only power on HSPI + e-ink controller now that we have a valid BMP
     hspi.begin(EPD_SCK_PIN, -1, EPD_MOSI_PIN, -1);
     display.epd2.selectSPI(hspi, SPISettings(4000000, MSBFIRST, SPI_MODE0));
     display.init(0);
+    displayInitialized = true;
 
-    // Connect WiFi
-    Serial1.print("Connecting to WiFi...");
-    WiFi.persistent(false);  // Don't write WiFi config to flash every boot (saves flash wear)
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    int retries = 0;
-    while (WiFi.status() != WL_CONNECTED && retries < 20) {
-        delay(500);
-        Serial1.print(".");
-        retries++;
-    }
+    // Basic BMP Parser for 1-bit
+    int offset = buffer[10] | (buffer[11] << 8);
+    int w = buffer[18] | (buffer[19] << 8);
+    int32_t h = (int32_t)(buffer[22] | (buffer[23] << 8) | (buffer[24] << 16) | (buffer[25] << 24));
 
-    // Default sleep interval (fallback if WiFi fails)
-    int sleepMinutes = DEFAULT_SLEEP_MINUTES;
+    Serial1.printf("BMP: %dx%d, offset=%d | Drawing to display...\n", w, (int)h, offset);
 
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial1.printf("\nConnected! (RSSI: %d dBm)\n", WiFi.RSSI());
+    display.setFullWindow();
+    display.firstPage();
+    do {
+        display.fillScreen(GxEPD_WHITE);
+        int rowSize = ((w + 31) / 32) * 4;
+        bool flip = true;
+        int absH = (int)h;
+        if (absH < 0) { absH = -absH; flip = false; }
 
-        // Setup OTA if enabled
-        if (OTA_ENABLED) {
-            setupOTA();
-            Serial1.printf("OTA enabled. Waiting %d seconds...\n", OTA_WAIT_SECONDS);
-            unsigned long startTime = millis();
-            while (millis() - startTime < (OTA_WAIT_SECONDS * 1000)) {
-                ArduinoOTA.handle();
-                delay(100);
-            }
-        }
-
-        // Get dynamic refresh rate
-        sleepMinutes = getRefreshRate();
-
-        // Read battery and build display URL
-        float batteryPct = -1;
-        if (BATTERY_ADC_PIN != -1) {
-            batteryPct = readBatteryPercentage();
-        }
-        Serial1.printf("Battery: %.1f%% | Refresh: %d min\n", batteryPct, sleepMinutes);
-
-        // Fetch display image with battery parameter
-        HTTPClient http;
-        String displayUrl = String(PI_SERVER_URL) + "/display.bmp";
-        if (batteryPct >= 0) {
-            displayUrl += "?battery=" + String((int)batteryPct);
-        }
-
-        Serial1.print("Fetching: ");
-        Serial1.println(displayUrl);
-
-        http.begin(displayUrl);
-        http.setTimeout(10000);  // 10 second timeout for image download
-        int httpCode = http.GET();
-
-        Serial1.printf("HTTP Response: %d\n", httpCode);
-
-        if (httpCode == 200) {
-            int len = http.getSize();
-            Serial1.printf("Image size: %d bytes\n", len);
-
-            // Standard Buffer for 1-bit image (~48KB)
-            if (len > 0 && len < 60000) {
-                Serial1.println("Allocating buffer...");
-                uint8_t* buffer = (uint8_t*)malloc(len);
-                if (buffer) {
-                    Serial1.println("Reading image data...");
-                    WiFiClient* stream = http.getStreamPtr();
-                    int bytesRead = 0;
-                    unsigned long readStart = millis();
-                    const unsigned long READ_TIMEOUT_MS = 15000;  // 15 second max for full image
-                    while (bytesRead < len && (millis() - readStart) < READ_TIMEOUT_MS) {
-                        int available = stream->available();
-                        if (available > 0) {
-                            int toRead = min(available, len - bytesRead);
-                            stream->readBytes(buffer + bytesRead, toRead);
-                            bytesRead += toRead;
-                        } else {
-                            delay(10);  // Brief wait for more data
-                        }
-                    }
-                    if (bytesRead < len) {
-                        Serial1.printf("WARNING: Only read %d/%d bytes (timeout)\n", bytesRead, len);
-                        free(buffer);
-                        http.end();
-                        // Skip display, go to sleep
-                        WiFi.disconnect(true);
-                        digitalWrite(LED_PIN, HIGH);
-                        esp_sleep_enable_timer_wakeup(sleepMinutes * 60ULL * 1000000ULL);
-                        if (BUTTON_WAKEUP_ENABLED) {
-                            esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, LOW);
-                        }
-                        Serial1.printf("Download failed - retrying in %d minutes\n", sleepMinutes);
-                        display.hibernate();
-                        esp_deep_sleep_start();
-                    }
-                    Serial1.printf("Data read complete (%d bytes in %lums)\n", bytesRead, millis() - readStart);
-
-                    // Basic BMP Parser for 1-bit
-                    int offset = buffer[10] | (buffer[11] << 8);
-                    int w = buffer[18] | (buffer[19] << 8);
-                    int h = buffer[22] | (buffer[23] << 8);
-
-                    Serial1.printf("BMP: %dx%d, offset=%d\n", w, h, offset);
-                    Serial1.println("Drawing to display...");
-
-                    display.setFullWindow();
-                    display.firstPage();
-                    do {
-                        display.fillScreen(GxEPD_WHITE);
-                        // Draw bitmap logic
-                         int rowSize = ((w + 31) / 32) * 4;
-                         bool flip = true;
-                         if (h < 0) { h = -h; flip = false; }
-
-                         for (int row=0; row<h; row++) {
-                             int y = flip ? (h - 1 - row) : row;
-                             uint8_t* ptr = buffer + offset + (row * rowSize);
-                             for (int col=0; col<w; col++) {
-                                 if (!((ptr[col/8] >> (7-(col%8))) & 1)) {
-                                     display.drawPixel(col, y, GxEPD_BLACK);
-                                 }
-                             }
-                         }
-                    } while (display.nextPage());
-                    free(buffer);
-                    Serial1.println("Image Displayed");
-                } else {
-                    Serial1.println("ERROR: Buffer allocation failed!");
+        for (int row = 0; row < absH; row++) {
+            int y = flip ? (absH - 1 - row) : row;
+            uint8_t* ptr = buffer + offset + (row * rowSize);
+            for (int col = 0; col < w; col++) {
+                if (!((ptr[col / 8] >> (7 - (col % 8))) & 1)) {
+                    display.drawPixel(col, y, GxEPD_BLACK);
                 }
-            } else {
-                Serial1.printf("ERROR: Invalid image size: %d bytes\n", len);
             }
-        } else {
-            Serial1.printf("ERROR: HTTP request failed: %d\n", httpCode);
         }
-        http.end();
-    }
+    } while (display.nextPage());
 
-    WiFi.disconnect(true);
-    digitalWrite(LED_PIN, HIGH); // LED OFF
+    free(buffer);
+    saveEtag(newEtag);
+    consecutiveFailures = 0;
+    Serial1.printf("Image Displayed | Battery: %.0f%% | Refresh: %d min\n", batteryPct, sleepMinutes);
 
-    // Configure wake sources
-    esp_sleep_enable_timer_wakeup(sleepMinutes * 60ULL * 1000000ULL);  // Timer wake
-
-    // Enable button wake: GREEN button on GPIO3
-    // Button is active LOW (INPUT_PULLUP, pressed = LOW), so wake on LOW
-    if (BUTTON_WAKEUP_ENABLED) {
-        esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, LOW);  // Wake when button pulled LOW
-        Serial1.printf("Button wake enabled on GPIO%d - press green button anytime to refresh\n", BUTTON_PIN);
-    }
-
-    Serial1.printf("Cycle took %lu ms total\n", millis());
-    Serial1.printf("Sleeping for %d minutes (or until button press)\n", sleepMinutes);
-    display.hibernate();
-    esp_deep_sleep_start();
+    enterDeepSleep(sleepMinutes, displayInitialized);
 }
 
 void loop() {}

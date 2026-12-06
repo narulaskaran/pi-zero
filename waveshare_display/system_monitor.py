@@ -24,32 +24,27 @@ class SystemMonitor:
         try:
             import sys
             sys.path.insert(0, str(Path(__file__).parent.parent / "subway_train_times"))
+            from config_loader import load_yaml_config
             from presence_detector import PresenceDetector
             from shared_presence_state import SharedPresenceState
-            import yaml
 
             # Store SharedPresenceState reference
             self.shared_state = SharedPresenceState
 
-            # Try to load config
-            config_path = Path(__file__).parent / "config.yaml"
-            if not config_path.exists():
-                config_path = Path(__file__).parent.parent / "subway_train_times" / "config.yaml"
+            config = load_yaml_config(
+                Path(__file__).parent / "config.yaml",
+                Path(__file__).parent.parent / "subway_train_times" / "config.yaml",
+            )
+            refresh_config = config.get("refresh_rate", {})
+            devices = refresh_config.get("devices", [])
 
-            if config_path.exists():
-                with open(config_path, 'r') as f:
-                    config = yaml.safe_load(f)
-
-                refresh_config = config.get("refresh_rate", {})
-                devices = refresh_config.get("devices", [])
-
-                if devices:
-                    self.presence_detector = PresenceDetector(
-                        mac_addresses=devices,
-                        grace_period_seconds=600  # 10-minute grace period
-                    )
-                    print(f"Presence detector initialized with {len(devices)} device(s)")
-                    print(f"Will write presence state to shared file for subway_train_times")
+            if devices:
+                self.presence_detector = PresenceDetector(
+                    mac_addresses=devices,
+                    grace_period_seconds=600  # 10-minute grace period
+                )
+                print(f"Presence detector initialized with {len(devices)} device(s)")
+                print(f"Will write presence state to shared file for subway_train_times")
         except Exception as e:
             print(f"Presence detector not available: {e}")
             self.presence_detector = None
