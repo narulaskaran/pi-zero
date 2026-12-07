@@ -122,30 +122,61 @@ def calculate_refresh_rate(now=None):
 WEATHER_CACHE_TTL_SECONDS = 900
 AIR_CACHE_TTL_SECONDS = 900
 ERROR_CACHE_TTL_SECONDS = 60
+CACHE_WARM_INTERVAL_SECONDS = 720  # Refresh every 12 min so 15-min caches stay warm between 30-min wakes
 
 _weather_cache = {}
 _weather_lock = threading.Lock()
 _air_cache = {}
 _air_lock = threading.Lock()
+_cache_warmer_started = False
+_cache_warmer_lock = threading.Lock()
 
 
-def _cached_fetch(cache, lock, key, fetcher, ttl_seconds, error_ttl_seconds=ERROR_CACHE_TTL_SECONDS):
-    """Thread-safe TTL cache for upstream HTTP fetches; short-caches failures."""
+def _station_coords(config=None):
+    """Return configured (lat, lon) for the primary station with NYC fallback."""
+    if config is None:
+        config = load_config()
+    if not isinstance(config, dict):
+        config = {}
+    station = (config.get("stations") or config.get("stops") or [{}])[0]
+    return station.get("lat", 40.78), station.get("lon", -73.97)
+
+
+def _cached_fetch(
+    cache,
+    lock,
+    key,
+    fetcher,
+    ttl_seconds,
+    error_ttl_seconds=ERROR_CACHE_TTL_SECONDS,
+    force=False,
+):
+    """Thread-safe TTL cache for upstream HTTP fetches; short-caches failures.
+
+    Network I/O runs outside ``lock`` so background cache refreshes never block
+    incoming ``/display.bmp`` requests. When ``force=True``, a failed refresh
+    preserves an existing non-None cached value instead of blanking the display.
+    """
     with lock:
         now = time.monotonic()
         item = cache.get(key)
-        if item and now - item[0] < item[2]:
+        if not force and item and now - item[0] < item[2]:
             return item[1]
-        try:
-            value = fetcher()
-            cache[key] = (now, value, ttl_seconds)
-            return value
-        except (requests.RequestException, OSError, ValueError):
-            cache[key] = (now, None, error_ttl_seconds)
-            return None
+    try:
+        value = fetcher()
+        with lock:
+            cache[key] = (time.monotonic(), value, ttl_seconds)
+        return value
+    except (requests.RequestException, OSError, ValueError):
+        with lock:
+            existing = cache.get(key)
+            if force and existing and existing[1] is not None:
+                return existing[1]
+            cache[key] = (time.monotonic(), None, error_ttl_seconds)
+        return None
 
 
-def get_weather(lat, lon):
+def get_weather(lat, lon, force=False):
     """Open-Meteo weather forecast. Cached for 15 minutes."""
     def _fetch():
         url = "https://api.open-meteo.com/v1/forecast"
@@ -162,11 +193,13 @@ def get_weather(lat, lon):
         r.raise_for_status()
         return r.json()
 
-    return _cached_fetch(_weather_cache, _weather_lock, (lat, lon), _fetch, WEATHER_CACHE_TTL_SECONDS)
+    return _cached_fetch(
+        _weather_cache, _weather_lock, (lat, lon), _fetch, WEATHER_CACHE_TTL_SECONDS, force=force
+    )
 
 
 # ============ DRAWING HELPERS ============
-def get_air_quality(lat, lon):
+def get_air_quality(lat, lon, force=False):
     """Modeled US AQI. Cache for 15 minutes; never label an old failed reading current."""
     def _fetch():
         response = requests.get(
@@ -177,7 +210,36 @@ def get_air_quality(lat, lon):
         response.raise_for_status()
         return response.json().get("current", {}).get("us_aqi")
 
-    return _cached_fetch(_air_cache, _air_lock, (lat, lon), _fetch, AIR_CACHE_TTL_SECONDS)
+    return _cached_fetch(
+        _air_cache, _air_lock, (lat, lon), _fetch, AIR_CACHE_TTL_SECONDS, force=force
+    )
+
+
+def refresh_upstream_caches():
+    """Proactively refresh weather + AQI caches off the HTTP request path."""
+    lat, lon = _station_coords()
+    get_weather(lat, lon, force=True)
+    get_air_quality(lat, lon, force=True)
+
+
+def start_cache_warmer(interval_seconds=CACHE_WARM_INTERVAL_SECONDS):
+    """Start a single daemon thread that keeps weather & AQI caches warm."""
+    global _cache_warmer_started
+    with _cache_warmer_lock:
+        if _cache_warmer_started:
+            return
+        _cache_warmer_started = True
+
+    def _loop():
+        while True:
+            try:
+                refresh_upstream_caches()
+            except Exception as exc:
+                logger.warning(f"Background cache refresh failed: {exc}")
+            time.sleep(interval_seconds)
+
+    thread = threading.Thread(target=_loop, name="upstream-cache-warmer", daemon=True)
+    thread.start()
 
 
 def draw_overlay(img, draw, overlay):
@@ -192,11 +254,7 @@ RENDERER_VERSION = "field-notes-2-weekday-art"
 def _prepare_display_data(now=None, weather=None):
     """Fetch weather, AQI, and one active-overlay snapshot for rendering and ETag checks."""
     now = now or datetime.now(home_edit.art_catalog.TIMEZONE)
-    config = load_config()
-    if not isinstance(config, dict):
-        config = {}
-    station = (config.get("stations") or config.get("stops") or [{}])[0]
-    lat, lon = station.get("lat", 40.78), station.get("lon", -73.97)
+    lat, lon = _station_coords()
     if weather is None:
         weather = get_weather(lat, lon)
     aqi = get_air_quality(lat, lon)
@@ -510,5 +568,7 @@ if __name__ == "__main__":
     port = server_config.get("port", 5000)
 
     logger.info("Presence detection handled by Waveshare display (shared state file)")
+    logger.info(f"Starting background weather/AQI cache warmer (every {CACHE_WARM_INTERVAL_SECONDS}s)")
+    start_cache_warmer()
     logger.info(f"Starting Flask server on {host}:{port}")
     app.run(host=host, port=port)
