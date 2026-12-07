@@ -10,6 +10,8 @@
 #include <GxEPD2_BW.h>
 #include <ArduinoOTA.h>
 #include <math.h>
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
 
 // ==================== CONFIGURATION ====================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
@@ -18,7 +20,7 @@ const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
 const char* OTA_HOSTNAME  = "reterminal-display";
 
 const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
-const int BACKOFF_MINUTES[] = {1, 2, 4, 8, 16, 30};  // Consecutive failure backoff (capped at 30)
+const int BACKOFF_MINUTES[] = {5, 15, 30};  // Consecutive failure backoff (avoids rapid retry storms)
 const int BACKOFF_STEPS = sizeof(BACKOFF_MINUTES) / sizeof(BACKOFF_MINUTES[0]);
 
 // Battery monitoring - reTerminal E1001 specific
@@ -45,6 +47,11 @@ const bool BUTTON_WAKEUP_ENABLED = true;
 #define EPD_RES_PIN   12
 #define EPD_BUSY_PIN  13
 #define LED_PIN       6
+#define SD_EN_PIN     16   // U13 microSD power enable
+#define I2C_SDA_PIN   19   // Onboard SHT40 / PCF8563 I2C bus
+#define I2C_SCL_PIN   20
+#define PDM_EN_PIN    38   // U12 microphone power enable
+#define BUZZER_EN_PIN 45   // Q7 buzzer enable
 #define SERIAL_RX     44
 #define SERIAL_TX     43
 
@@ -146,8 +153,10 @@ bool waitForWiFi(unsigned long timeoutMs) {
 
 bool connectWiFi(bool& usedFastCache) {
     usedFastCache = false;
+    WiFi.persistent(false);      // Don't write WiFi config to flash every boot (saves flash wear)
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_STA);
-    WiFi.persistent(false);  // Don't write WiFi config to flash every boot (saves flash wear)
+    WiFi.setSleep(false);        // Disable Wi-Fi modem sleep for faster, more reliable association
 
     // Fast path: reuse cached BSSID, channel, and static IP to skip full scan + DHCP
     if (rtcWifiValid) {
@@ -155,15 +164,18 @@ bool connectWiFi(bool& usedFastCache) {
         WiFi.config(IPAddress(rtcIp), IPAddress(rtcGateway), IPAddress(rtcSubnet),
                     IPAddress(rtcDns1), IPAddress(rtcDns2));
         WiFi.begin(WIFI_SSID, WIFI_PASSWORD, rtcChannel, rtcBssid, true);
-        if (waitForWiFi(3500)) {
+        if (waitForWiFi(2000)) {
             usedFastCache = true;
             Serial1.printf("Fast WiFi connected in %lu ms (RSSI: %d dBm)\n", millis(), WiFi.RSSI());
             return true;
         }
         Serial1.println("Fast WiFi failed; falling back to full scan + DHCP");
         rtcWifiValid = false;
-        WiFi.disconnect(false);
-        WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE);
+        WiFi.disconnect(true, true);
+        delay(100);
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
     }
 
     // Full scan + DHCP fallback
@@ -286,10 +298,26 @@ void setupOTA() {
     ArduinoOTA.begin();
 }
 
+// Peripheral/panel enable rails driven LOW and latched during deep sleep
+static const gpio_num_t LOW_SLEEP_PINS[] = {
+    (gpio_num_t)EPD_RES_PIN,
+    (gpio_num_t)BATTERY_ENABLE_PIN,
+    (gpio_num_t)SD_EN_PIN,
+    (gpio_num_t)PDM_EN_PIN,
+    (gpio_num_t)BUZZER_EN_PIN,
+};
+
+void releaseSleepHolds() {
+    gpio_deep_sleep_hold_dis();
+    for (gpio_num_t pin : LOW_SLEEP_PINS) {
+        gpio_hold_dis(pin);
+    }
+    rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
+}
+
 void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
     shutdownWiFi();
-    digitalWrite(BATTERY_ENABLE_PIN, LOW);
-    digitalWrite(LED_PIN, HIGH);  // LED OFF
+    digitalWrite(LED_PIN, HIGH);  // LED OFF (active LOW)
 
     // Only hibernate/release SPI if we actually woke the e-ink panel this cycle
     if (displayInitialized) {
@@ -297,9 +325,22 @@ void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
         hspi.end();
     }
 
+    // Disable I2C bus and latch peripheral/panel enable rails LOW across deep sleep
+    gpio_set_direction((gpio_num_t)I2C_SDA_PIN, GPIO_MODE_DISABLE);
+    gpio_set_direction((gpio_num_t)I2C_SCL_PIN, GPIO_MODE_DISABLE);
+    for (gpio_num_t pin : LOW_SLEEP_PINS) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+        gpio_hold_en(pin);
+    }
+    gpio_deep_sleep_hold_en();
+
     esp_sleep_enable_timer_wakeup((uint64_t)sleepMinutes * 60ULL * 1000000ULL);
     if (BUTTON_WAKEUP_ENABLED) {
-        esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, LOW);
+        // EXT1 works alongside gpio_deep_sleep_hold_en() on ESP32-S3; keep RTC pull-up active
+        rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
+        rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
+        esp_sleep_enable_ext1_wakeup(1ULL << BUTTON_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
     }
 
     Serial1.printf("Cycle took %lu ms total | Sleeping %d min\n", millis(), sleepMinutes);
@@ -309,15 +350,18 @@ void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
 
 // ==================== MAIN LOGIC ====================
 void setup() {
-    // 80 MHz is the lowest ESP32-S3 clock supporting Wi-Fi; cuts active MCU draw
-    // with no visible impact (refresh is bottlenecked by the e-ink panel).
-    setCpuFrequencyMhz(80);
+    // Release deep-sleep GPIO holds before touching any peripherals
+    releaseSleepHolds();
+
+    // Run at 160 MHz for reliable Wi-Fi PHY/association, then drop to 80 MHz
+    // once Wi-Fi shuts down (before the panel-bound e-ink refresh).
+    setCpuFrequencyMhz(160);
 
     Serial1.begin(115200, SERIAL_8N1, SERIAL_RX, SERIAL_TX);
 
     // Check wakeup reason before touching LED or peripherals
     esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-    bool isButtonWake = (wakeup_reason == ESP_SLEEP_WAKEUP_EXT0);
+    bool isButtonWake = (wakeup_reason == ESP_SLEEP_WAKEUP_EXT1);
     bool isTimerWake  = (wakeup_reason == ESP_SLEEP_WAKEUP_TIMER);
 
     // Keep LED off on silent timer wakes; light it for button wakes and initial boot
@@ -462,6 +506,9 @@ void setup() {
 
     // Shut Wi-Fi OFF before waking or refreshing the e-ink panel (saves ~5-10s of radio draw)
     shutdownWiFi();
+
+    // Drop CPU clock to 80 MHz for the panel-bound e-ink refresh
+    setCpuFrequencyMhz(80);
 
     // Deferred display init: only power on HSPI + e-ink controller now that we have a valid BMP
     hspi.begin(EPD_SCK_PIN, -1, EPD_MOSI_PIN, -1);

@@ -231,6 +231,37 @@ class PowerOptimizationTests(unittest.TestCase):
         self.assertEqual((png_mono.size, png_mono.mode), ((800, 480), '1'))
         self.assertEqual(png_mono.tobytes(), bmp.tobytes())
 
+    def test_refresh_upstream_caches_warms_and_preserves_last_good_value_on_error(self):
+        weather_resp = MagicMock()
+        weather_resp.json.return_value = WEATHER
+        weather_resp.raise_for_status.return_value = None
+
+        aqi_resp = MagicMock()
+        aqi_resp.json.return_value = {'current': {'us_aqi': 42}}
+        aqi_resp.raise_for_status.return_value = None
+
+        self.patches[3].stop()  # real get_air_quality
+        self.patches[4].stop()  # real get_weather
+
+        clock = [1000.0]
+        with patch.object(server.requests, 'get', side_effect=[weather_resp, aqi_resp]) as req_get, \
+             patch.object(server.time, 'monotonic', side_effect=lambda: clock[0]):
+            server.refresh_upstream_caches()
+            self.assertEqual(req_get.call_count, 2)
+
+            # Subsequent request path hits warm caches without upstream HTTP calls
+            self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
+            self.assertEqual(server.get_air_quality(40.78, -73.97), 42)
+            self.assertEqual(req_get.call_count, 2)
+
+        # A failed forced refresh preserves the last known good value
+        clock[0] += 720.0
+        with patch.object(server.requests, 'get', side_effect=server.requests.RequestException('timeout')), \
+             patch.object(server.time, 'monotonic', side_effect=lambda: clock[0]):
+            server.refresh_upstream_caches()
+            self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
+            self.assertEqual(server.get_air_quality(40.78, -73.97), 42)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
