@@ -262,6 +262,60 @@ class PowerOptimizationTests(unittest.TestCase):
             self.assertEqual(server.get_weather(40.78, -73.97), WEATHER)
             self.assertEqual(server.get_air_quality(40.78, -73.97), 42)
 
+    def test_pull_ota_headers_and_firmware_bin_route(self):
+        import hashlib
+        import json
+
+        fw_dir = self.state / 'firmware'
+        fw_dir.mkdir()
+        payload = b'\xe9' + (b'A' * 70000)
+        expected_md5 = hashlib.md5(payload).hexdigest()
+
+        with patch.object(server, 'FIRMWARE_DIR', fw_dir):
+            server._firmware_cache['sig'] = None
+            # No staged firmware yet -> 404 and no headers
+            self.assertEqual(self.client.get('/firmware.bin').status_code, 404)
+            r_none = self.client.get('/display.bmp?battery=80&fw=old-v1')
+            self.assertNotIn('X-Firmware-Version', r_none.headers)
+
+            # Stage firmware binary + metadata
+            (fw_dir / 'reterminal.bin').write_bytes(payload)
+            (fw_dir / 'metadata.json').write_text(json.dumps({
+                'version': '2026.12.10-pull-ota-v2',
+                'md5': expected_md5,
+            }))
+
+            # Older device receives pull-OTA headers on both 200 and 304
+            r_old = self.client.get('/display.bmp?battery=80&fw=old-v1')
+            self.assertEqual(r_old.status_code, 200)
+            self.assertEqual(r_old.headers.get('X-Firmware-Version'), '2026.12.10-pull-ota-v2')
+            self.assertEqual(r_old.headers.get('X-Firmware-MD5'), expected_md5)
+
+            r_304 = self.client.get(
+                '/display.bmp?battery=80&fw=old-v1',
+                headers={'If-None-Match': r_old.headers['ETag']},
+            )
+            self.assertEqual(r_304.status_code, 304)
+            self.assertEqual(r_304.headers.get('X-Firmware-Version'), '2026.12.10-pull-ota-v2')
+            self.assertEqual(r_304.headers.get('X-Firmware-MD5'), expected_md5)
+
+            # Up-to-date device or caller without fw param gets no OTA headers
+            r_same = self.client.get('/display.bmp?battery=80&fw=2026.12.10-pull-ota-v2')
+            self.assertNotIn('X-Firmware-Version', r_same.headers)
+            r_nofw = self.client.get('/display.bmp?battery=80')
+            self.assertNotIn('X-Firmware-Version', r_nofw.headers)
+
+            # /firmware.bin serves exact staged binary with headers
+            with self.client.get('/firmware.bin') as r_bin:
+                self.assertEqual(r_bin.status_code, 200)
+                self.assertEqual(r_bin.data, payload)
+                self.assertEqual(r_bin.headers.get('X-Firmware-MD5'), expected_md5)
+
+            # /status reports staged firmware metadata
+            st = self.client.get('/status').get_json()
+            self.assertEqual(st['staged_firmware']['version'], '2026.12.10-pull-ota-v2')
+            self.assertEqual(st['staged_firmware']['md5'], expected_md5)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
