@@ -272,14 +272,11 @@ arduino-cli upload --fqbn esp32:esp32:esp32s3 -p reterminal-display.local .
 ```
 
 **Automatic Pull-OTA (Recommended — zero-touch over Wi-Fi):**
-Stage a compiled `.bin` on the Pi and the reTerminal will automatically download, verify MD5, flash, and reboot on its next scheduled wake (or green-button tap):
+Run `stage-pull-ota.sh` from your laptop/build machine to sync `.ino.example` → your local `.ino` (preserving credentials), compile with `arduino-cli`, compute the MD5, and atomically stage `reterminal.bin` + `metadata.json` on the Pi. The reTerminal will automatically download, verify MD5, flash, and reboot on its next scheduled wake (or green-button tap):
 ```bash
-# On laptop/build machine:
-arduino-cli compile --fqbn esp32:esp32:esp32s3 --output-dir /tmp/reterminal-ota \
-  subway_train_times/reterminal-sketch
-MD5=$(md5sum /tmp/reterminal-ota/reterminal-sketch.ino.bin | awk '{print $1}')
-scp /tmp/reterminal-ota/reterminal-sketch.ino.bin <PI>:~/pi-zero/subway_train_times/firmware/reterminal.bin
-ssh <PI> "printf '{\"version\": \"<NEW_FW_VERSION>\", \"md5\": \"%s\"}\n' '$MD5' > ~/pi-zero/subway_train_times/firmware/metadata.json"
+cd subway_train_times
+./stage-pull-ota.sh pi@<PI_HOST>          # sync + compile + stage on Pi
+./stage-pull-ota.sh --dry-run             # sync + compile + print MD5 only
 ```
 
 **Button controls & push-OTA fallback:**
