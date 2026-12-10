@@ -15,6 +15,9 @@
 #include <math.h>
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
+#include "lwip/etharp.h"
+#include "lwip/netif.h"
+#include "lwip/tcpip.h"
 
 struct ApCandidate {
     uint8_t bssid[6];
@@ -27,7 +30,7 @@ const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
 const char* OTA_HOSTNAME  = "reterminal-display";
-const char* FW_VERSION    = "2026.12.10-pull-ota-v4";
+const char* FW_VERSION    = "2026.12.10-pull-ota-v5";
 
 const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
 const int BACKOFF_MINUTES[] = {10, 20, 30};  // Consecutive failure backoff (avoids retry storms)
@@ -196,7 +199,22 @@ void savePreferredBssid() {
     }
 }
 
+static void gratuitousArpCallback(void* arg) {
+    (void)arg;
+    if (netif_default != nullptr) {
+        etharp_gratuitous(netif_default);
+    }
+}
+
+void announceOnLan() {
+    // Broadcast a Gratuitous ARP on the lwIP tcpip thread so mesh bridges
+    // update L2 MAC forwarding for this ESP32 and LAN peers refresh their
+    // ARP cache before our first TCP SYN.
+    tcpip_callback(gratuitousArpCallback, nullptr);
+}
+
 void logWiFiConnected() {
+    WiFi.setSleep(false);  // Ensure modem sleep remains disabled after association
     Serial1.printf("\nConnected in %lu ms! IP=%s gw=%s mask=%s BSSID=%s (RSSI: %d dBm, ch %d)\n",
                    millis(), WiFi.localIP().toString().c_str(),
                    WiFi.gatewayIP().toString().c_str(),
@@ -222,7 +240,7 @@ bool connectWiFi() {
                            preferredBssid[3], preferredBssid[4], preferredBssid[5],
                            (int)preferredChannel);
             WiFi.begin(WIFI_SSID, WIFI_PASSWORD, preferredChannel, preferredBssid, true);
-            if (waitForWiFi(4000)) {
+            if (waitForWiFi(5000)) {
                 logWiFiConnected();
                 return true;
             }
@@ -237,7 +255,7 @@ bool connectWiFi() {
                        preferredBssid[0], preferredBssid[1], preferredBssid[2],
                        preferredBssid[3], preferredBssid[4], preferredBssid[5]);
         WiFi.begin(WIFI_SSID, WIFI_PASSWORD, 0, preferredBssid, true);
-        if (waitForWiFi(5000)) {
+        if (waitForWiFi(9000)) {
             preferredChannel = WiFi.channel();
             logWiFiConnected();
             return true;
@@ -314,6 +332,7 @@ bool connectCandidateAP(const struct ApCandidate& cand) {
     WiFi.setSleep(false);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD, cand.channel, cand.bssid, true);
     if (waitForWiFi(8000)) {
+        WiFi.setSleep(false);  // Ensure modem sleep remains disabled after roaming
         Serial1.printf("Connected to alternate AP! IP=%s BSSID=%s (RSSI: %d dBm, ch %d)\n",
                        WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
                        WiFi.RSSI(), WiFi.channel());
@@ -367,6 +386,27 @@ void beginDisplayRequest(HTTPClient& http, const String& url, bool isButtonWake)
     if (!isButtonWake && lastEtag[0] != '\0') {
         http.addHeader("If-None-Match", lastEtag);
     }
+}
+
+// Attempt /display.bmp on the currently associated AP, sending a Gratuitous ARP
+// before each attempt so mesh bridges update L2 MAC forwarding before TCP SYN.
+// Leaves `http` open when httpCode > 0 so the caller can read headers and body.
+int fetchDisplayWithRetry(HTTPClient& http, const String& url, bool isButtonWake,
+                          int attempts, unsigned long initialSettleMs) {
+    int httpCode = -1;
+    for (int attempt = 1; attempt <= attempts; attempt++) {
+        announceOnLan();
+        delay(attempt == 1 ? initialSettleMs : 400);
+        beginDisplayRequest(http, url, isButtonWake);
+        httpCode = http.GET();
+        if (httpCode > 0) {
+            return httpCode;
+        }
+        Serial1.printf("HTTP attempt %d/%d failed: %d (%s)\n",
+                       attempt, attempts, httpCode, http.errorToString(httpCode).c_str());
+        http.end();
+    }
+    return httpCode;
 }
 
 // Fallback for older servers that don't send X-Refresh-Minutes on /display.bmp
@@ -699,12 +739,11 @@ void setup() {
     Serial1.print("Fetching: ");
     Serial1.println(displayUrl);
 
-    beginDisplayRequest(http, displayUrl, isButtonWake);
-    int httpCode = http.GET();
+    // Try twice on the current AP with Gratuitous ARP before abandoning it —
+    // avoids unnecessary mesh AP ping-pong after a single dropped SYN-ACK.
+    int httpCode = fetchDisplayWithRetry(http, displayUrl, isButtonWake, 2, 150);
     if (httpCode <= 0) {
-        Serial1.printf("HTTP Response: %d (%s) - attempting recovery...\n",
-                       httpCode, http.errorToString(httpCode).c_str());
-        http.end();
+        Serial1.println("Current AP failed; scanning alternate APs...");
         preferredBssidValid = false;
         preferredChannel = 0;
 
@@ -716,22 +755,11 @@ void setup() {
         ApCandidate alternates[3];
         int altCount = haveBssid ? findAlternateAPs(failedBssid, alternates, 3) : 0;
 
-        if (altCount > 0) {
-            for (int i = 0; i < altCount && httpCode <= 0; i++) {
-                if (!connectCandidateAP(alternates[i])) continue;
-                displayUrl = buildDisplayUrl(batteryPct, batteryMv);
-                beginDisplayRequest(http, displayUrl, isButtonWake);
-                httpCode = http.GET();
-                if (httpCode <= 0) {
-                    Serial1.printf("Alternate AP HTTP Response: %d (%s)\n",
-                                   httpCode, http.errorToString(httpCode).c_str());
-                    http.end();
-                }
-            }
-        } else {
-            delay(300);
-            beginDisplayRequest(http, displayUrl, isButtonWake);
-            httpCode = http.GET();
+        for (int i = 0; i < altCount && httpCode <= 0; i++) {
+            if (!connectCandidateAP(alternates[i])) continue;
+            displayUrl = buildDisplayUrl(batteryPct, batteryMv);
+            // Allow extra L2 settle time after roaming between mesh nodes
+            httpCode = fetchDisplayWithRetry(http, displayUrl, isButtonWake, 2, 400);
         }
     }
     Serial1.printf("HTTP Response: %d\n", httpCode);
@@ -768,6 +796,9 @@ void setup() {
 
     if (httpCode != 200) {
         http.end();
+        if (isButtonWake) {
+            blinkErrorLed(2);  // Visual cue: button wake + Wi-Fi OK, but server unreachable
+        }
         sleepMinutes = nextFailureBackoffMinutes();
         Serial1.printf("ERROR: HTTP request failed (%d) - backing off for %d min (streak=%u)\n",
                        httpCode, sleepMinutes, consecutiveFailures);

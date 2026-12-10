@@ -327,6 +327,11 @@ class PowerOptimizationTests(unittest.TestCase):
         self.assertIn('#include <Preferences.h>', code_only)
         self.assertIn('loadPreferredBssidFromNvs()', code_only)
         self.assertIn('findAlternateAPs(', code_only)
+        # Announce L2 MAC via thread-safe Gratuitous ARP and retry same AP before roaming
+        self.assertIn('etharp_gratuitous(netif_default)', code_only)
+        self.assertIn('tcpip_callback(gratuitousArpCallback', code_only)
+        self.assertIn('fetchDisplayWithRetry(', code_only)
+        self.assertIn('blinkErrorLed(2);', code_only)
         # Never re-introduce deep-sleep GPIO holds that wake the EPD out of 1 uA hibernation
         self.assertNotIn('gpio_deep_sleep_hold_en()', code_only)
         self.assertNotIn('gpio_hold_en(', code_only)
