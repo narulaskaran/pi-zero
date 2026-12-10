@@ -316,6 +316,25 @@ class PowerOptimizationTests(unittest.TestCase):
             self.assertEqual(st['staged_firmware']['version'], '2026.12.10-pull-ota-v2')
             self.assertEqual(st['staged_firmware']['md5'], expected_md5)
 
+    def test_reterminal_sketch_power_mesh_and_ota_invariants(self):
+        sketch = (Path(__file__).resolve().parent / 'reterminal-sketch' / 'reterminal-sketch.ino.example').read_text()
+        code_only = '\n'.join(
+            line for line in sketch.splitlines() if not line.lstrip().startswith('//')
+        )
+        # Keep modem sleep off during the ~2s active window to avoid ARP/SYN drops
+        self.assertIn('WiFi.setSleep(false);', code_only)
+        # Persist working AP BSSID to NVS + scan alternate APs on mesh LAN failure
+        self.assertIn('#include <Preferences.h>', code_only)
+        self.assertIn('loadPreferredBssidFromNvs()', code_only)
+        self.assertIn('findAlternateAPs(', code_only)
+        # Never re-introduce deep-sleep GPIO holds that wake the EPD out of 1 uA hibernation
+        self.assertNotIn('gpio_deep_sleep_hold_en()', code_only)
+        self.assertNotIn('gpio_hold_en(', code_only)
+        # Green button tap = instant refresh; hold = push-OTA fallback
+        self.assertIn('pushOtaRequested', code_only)
+        # Pull-OTA MD5 verification remains enforced
+        self.assertIn('Update.setMD5(', code_only)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -9,18 +9,25 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Update.h>
+#include <Preferences.h>
 #include <GxEPD2_BW.h>
 #include <ArduinoOTA.h>
 #include <math.h>
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 
+struct ApCandidate {
+    uint8_t bssid[6];
+    int32_t channel;
+    int32_t rssi;
+};
+
 // ==================== CONFIGURATION ====================
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
 const char* OTA_HOSTNAME  = "reterminal-display";
-const char* FW_VERSION    = "2026.12.10-pull-ota-v1";
+const char* FW_VERSION    = "2026.12.10-pull-ota-v4";
 
 const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
 const int BACKOFF_MINUTES[] = {10, 20, 30};  // Consecutive failure backoff (avoids retry storms)
@@ -76,6 +83,9 @@ GxEPD2_DISPLAY_CLASS<GxEPD2_DRIVER_CLASS, MAX_HEIGHT(GxEPD2_DRIVER_CLASS)>
 RTC_DATA_ATTR uint8_t consecutiveFailures = 0;
 RTC_DATA_ATTR char lastEtag[64] = "";
 RTC_DATA_ATTR char lastFailedOtaVersion[48] = "";
+RTC_DATA_ATTR bool preferredBssidValid = false;
+RTC_DATA_ATTR uint8_t preferredBssid[6] = {0};
+RTC_DATA_ATTR int32_t preferredChannel = 0;
 
 // ==================== HELPER FUNCTIONS ====================
 /**
@@ -110,21 +120,21 @@ float readBatteryPercentage(int& batteryMvOut) {
     // Step 1: Enable battery voltage divider
     pinMode(BATTERY_ENABLE_PIN, OUTPUT);
     digitalWrite(BATTERY_ENABLE_PIN, HIGH);
-    delay(200);  // Wait for divider + RC filter to stabilize (per Seeed's ESPHome config)
+    delay(30);  // 10k||10k + 100nF RC filter tau=0.5ms; 30ms = 60*tau
 
     // Step 2: Configure ADC attenuation for 0–3.1V calibrated range
     analogSetPinAttenuation(BATTERY_ADC_PIN, ADC_11db);
 
     // Discard first sample after enabling divider / configuring attenuation
     (void)analogReadMilliVolts(BATTERY_ADC_PIN);
-    delay(5);
+    delay(2);
 
     // Step 3: Average factory-calibrated millivolt readings
     uint32_t totalMv = 0;
-    const int samples = 16;
+    const int samples = 8;
     for (int i = 0; i < samples; i++) {
         totalMv += analogReadMilliVolts(BATTERY_ADC_PIN);
-        delay(5);
+        delay(2);
     }
 
     // Step 4: Disable voltage divider immediately to prevent ~210 uA current leak
@@ -148,22 +158,168 @@ bool waitForWiFi(unsigned long timeoutMs) {
     return WiFi.status() == WL_CONNECTED;
 }
 
+void loadPreferredBssidFromNvs() {
+    if (preferredBssidValid) return;
+    Preferences prefs;
+    if (!prefs.begin("wifi", true)) return;
+    uint8_t stored[6] = {0};
+    if (prefs.getBytesLength("bssid") == 6 && prefs.getBytes("bssid", stored, 6) == 6) {
+        memcpy(preferredBssid, stored, 6);
+        preferredBssidValid = true;
+        preferredChannel = 0;  // Channel will be learned on connect
+    }
+    prefs.end();
+}
+
+void savePreferredBssid() {
+    const uint8_t* bssid = WiFi.BSSID();
+    if (bssid == nullptr) return;
+
+    preferredChannel = WiFi.channel();
+    bool changed = (!preferredBssidValid || memcmp(preferredBssid, bssid, 6) != 0);
+    memcpy(preferredBssid, bssid, 6);
+    preferredBssidValid = true;
+
+    if (!changed) return;
+
+    // Persist working BSSID to NVS only when it actually changes (~1 write/year)
+    // so cold boots and pull-OTA reboots also skip broken mesh nodes.
+    Preferences prefs;
+    if (prefs.begin("wifi", false)) {
+        uint8_t existing[6] = {0};
+        if (prefs.getBytesLength("bssid") != 6 ||
+            prefs.getBytes("bssid", existing, 6) != 6 ||
+            memcmp(existing, bssid, 6) != 0) {
+            prefs.putBytes("bssid", bssid, 6);
+        }
+        prefs.end();
+    }
+}
+
+void logWiFiConnected() {
+    Serial1.printf("\nConnected in %lu ms! IP=%s gw=%s mask=%s BSSID=%s (RSSI: %d dBm, ch %d)\n",
+                   millis(), WiFi.localIP().toString().c_str(),
+                   WiFi.gatewayIP().toString().c_str(),
+                   WiFi.subnetMask().toString().c_str(),
+                   WiFi.BSSIDstr().c_str(), WiFi.RSSI(), WiFi.channel());
+}
+
 bool connectWiFi() {
-    // Plain DHCP association is far more reliable than cached BSSID/static-IP on
+    // Plain DHCP association is far more reliable than static-IP caching on
     // band-steering routers that rotate channels or reject stale static leases.
     WiFi.persistent(false);  // Don't write WiFi config to flash every boot (saves flash wear)
     WiFi.setAutoReconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);    // Disable Wi-Fi modem sleep during short wake (~2-3s) to prevent ARP/SYN drops
+
+    loadPreferredBssidFromNvs();
+
+    // On mesh networks, prefer the last AP that successfully reached the Pi (DHCP).
+    if (preferredBssidValid) {
+        if (preferredChannel > 0) {
+            Serial1.printf("Fast-connecting preferred AP %02X:%02X:%02X:%02X:%02X:%02X (ch %d)...",
+                           preferredBssid[0], preferredBssid[1], preferredBssid[2],
+                           preferredBssid[3], preferredBssid[4], preferredBssid[5],
+                           (int)preferredChannel);
+            WiFi.begin(WIFI_SSID, WIFI_PASSWORD, preferredChannel, preferredBssid, true);
+            if (waitForWiFi(4000)) {
+                logWiFiConnected();
+                return true;
+            }
+            Serial1.println("\nCached channel missed; trying preferred AP on any channel");
+            preferredChannel = 0;
+            WiFi.disconnect(false);
+            delay(50);
+            WiFi.setSleep(false);
+        }
+
+        Serial1.printf("Connecting to preferred AP %02X:%02X:%02X:%02X:%02X:%02X...",
+                       preferredBssid[0], preferredBssid[1], preferredBssid[2],
+                       preferredBssid[3], preferredBssid[4], preferredBssid[5]);
+        WiFi.begin(WIFI_SSID, WIFI_PASSWORD, 0, preferredBssid, true);
+        if (waitForWiFi(5000)) {
+            preferredChannel = WiFi.channel();
+            logWiFiConnected();
+            return true;
+        }
+        Serial1.println("\nPreferred AP unavailable; falling back to open scan");
+        preferredBssidValid = false;
+        preferredChannel = 0;
+        WiFi.disconnect(false);
+        delay(100);
+        WiFi.setSleep(false);
+    }
 
     Serial1.print("Connecting to WiFi...");
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    if (waitForWiFi(15000)) {
-        Serial1.printf("\nConnected in %lu ms! IP=%s (RSSI: %d dBm, ch %d)\n",
-                       millis(), WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
+    if (waitForWiFi(12000)) {
+        logWiFiConnected();
         return true;
     }
 
     Serial1.println("\nWiFi connection failed");
+    return false;
+}
+
+// Scan for up to maxCandidates alternate APs on WIFI_SSID (sorted by RSSI descending).
+int findAlternateAPs(const uint8_t* failedBssid, struct ApCandidate* out, int maxCandidates) {
+    if (failedBssid == nullptr || maxCandidates <= 0) return 0;
+
+    Serial1.println("Scanning for alternate APs on same SSID...");
+    int n = WiFi.scanNetworks(false, false);
+    int count = 0;
+
+    for (int i = 0; i < n; i++) {
+        if (WiFi.SSID(i) != WIFI_SSID) continue;
+        const uint8_t* bssid = WiFi.BSSID(i);
+        if (!bssid) continue;
+        bool same = (memcmp(bssid, failedBssid, 6) == 0);
+        Serial1.printf("  AP[%d]: BSSID=%s ch=%d RSSI=%d dBm%s\n",
+                       i, WiFi.BSSIDstr(i).c_str(), WiFi.channel(i), WiFi.RSSI(i),
+                       same ? " (current)" : "");
+        if (same) continue;
+
+        ApCandidate cand;
+        memcpy(cand.bssid, bssid, 6);
+        cand.channel = WiFi.channel(i);
+        cand.rssi = WiFi.RSSI(i);
+
+        // Insertion-sort descending by RSSI
+        int pos = count;
+        if (count < maxCandidates) {
+            count++;
+        } else if (cand.rssi <= out[count - 1].rssi) {
+            continue;
+        } else {
+            pos = count - 1;
+        }
+        while (pos > 0 && cand.rssi > out[pos - 1].rssi) {
+            out[pos] = out[pos - 1];
+            pos--;
+        }
+        out[pos] = cand;
+    }
+
+    WiFi.scanDelete();
+    return count;
+}
+
+bool connectCandidateAP(const struct ApCandidate& cand) {
+    Serial1.printf("Switching to alternate AP %02X:%02X:%02X:%02X:%02X:%02X (ch %d, RSSI %d dBm)...\n",
+                   cand.bssid[0], cand.bssid[1], cand.bssid[2],
+                   cand.bssid[3], cand.bssid[4], cand.bssid[5],
+                   (int)cand.channel, (int)cand.rssi);
+    WiFi.disconnect(false);
+    delay(100);
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD, cand.channel, cand.bssid, true);
+    if (waitForWiFi(8000)) {
+        Serial1.printf("Connected to alternate AP! IP=%s BSSID=%s (RSSI: %d dBm, ch %d)\n",
+                       WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(),
+                       WiFi.RSSI(), WiFi.channel());
+        return true;
+    }
+    Serial1.println("Alternate AP connection failed");
     return false;
 }
 
@@ -184,6 +340,33 @@ int parseRefreshHeader(HTTPClient& http) {
         }
     }
     return -1;
+}
+
+String buildDisplayUrl(float batteryPct, int batteryMv) {
+    String url = String(PI_SERVER_URL) + "/display.bmp";
+    if (batteryPct >= 0) {
+        url += "?battery=" + String((int)roundf(batteryPct))
+             + "&v=" + String(batteryMv)
+             + "&rssi=" + String(WiFi.RSSI())
+             + "&fw=" + String(FW_VERSION);
+    } else {
+        url += "?rssi=" + String(WiFi.RSSI()) + "&fw=" + String(FW_VERSION);
+    }
+    return url;
+}
+
+void beginDisplayRequest(HTTPClient& http, const String& url, bool isButtonWake) {
+    static const char* headerKeys[] = {"ETag", "X-Refresh-Minutes", "X-Firmware-Version", "X-Firmware-MD5"};
+    http.begin(url);
+    http.setConnectTimeout(5000);
+    http.setTimeout(10000);
+    http.collectHeaders(headerKeys, 4);
+
+    // Send cached ETag on timer wakes so unchanged screens skip download + redraw.
+    // Manual button wakes omit If-None-Match to always force a fresh render.
+    if (!isButtonWake && lastEtag[0] != '\0') {
+        http.addHeader("If-None-Match", lastEtag);
+    }
 }
 
 // Fallback for older servers that don't send X-Refresh-Minutes on /display.bmp
@@ -297,6 +480,7 @@ bool performPullOTA(const String& targetVersion, const String& expectedMd5) {
     HTTPClient otaHttp;
     String fwUrl = String(PI_SERVER_URL) + "/firmware.bin";
     otaHttp.begin(fwUrl);
+    otaHttp.setConnectTimeout(8000);
     otaHttp.setTimeout(30000);
 
     int code = otaHttp.GET();
@@ -450,8 +634,24 @@ void setup() {
     // Setup button as input (active LOW with internal pull-up)
     pinMode(BUTTON_PIN, INPUT_PULLUP);
 
+    // Tap green button = instant manual refresh (pull-OTA still runs automatically).
+    // Hold green button (~1.2s) = open legacy ArduinoOTA push-OTA window.
+    bool pushOtaRequested = false;
     if (isButtonWake) {
-        Serial1.println("Woke up by GREEN BUTTON press - manual refresh + OTA window!");
+        if (OTA_ENABLED && digitalRead(BUTTON_PIN) == LOW) {
+            unsigned long holdStart = millis();
+            while (digitalRead(BUTTON_PIN) == LOW && (millis() - holdStart) < 1200) {
+                delay(20);
+            }
+            if (digitalRead(BUTTON_PIN) == LOW) {
+                pushOtaRequested = true;
+                blinkErrorLed(3);
+                digitalWrite(LED_PIN, LOW);  // Keep LED ON during OTA window
+            }
+        }
+        Serial1.println(pushOtaRequested
+                            ? "Woke up by GREEN BUTTON hold - manual refresh + push-OTA window!"
+                            : "Woke up by GREEN BUTTON press - instant manual refresh!");
     } else if (isTimerWake) {
         Serial1.println("Woke up by timer");
     } else {
@@ -478,8 +678,8 @@ void setup() {
         enterDeepSleep(sleepMinutes, false);
     }
 
-    // Only open the push-OTA wait window on manual button wakes
-    if (OTA_ENABLED && isButtonWake) {
+    // Only open the push-OTA wait window when the green button was held on wake
+    if (OTA_ENABLED && pushOtaRequested) {
         setupOTA();
         Serial1.printf("OTA enabled. Waiting %d seconds...\n", OTA_WAIT_SECONDS);
         unsigned long startTime = millis();
@@ -494,35 +694,50 @@ void setup() {
     // Single combined request: fetches image (or 304) + X-Refresh-Minutes + ETag + pull-OTA headers
     // Include raw mV, Wi-Fi RSSI, and firmware version for telemetry + pull-OTA checks.
     HTTPClient http;
-    String displayUrl = String(PI_SERVER_URL) + "/display.bmp";
-    if (batteryPct >= 0) {
-        displayUrl += "?battery=" + String((int)roundf(batteryPct))
-                    + "&v=" + String(batteryMv)
-                    + "&rssi=" + String(WiFi.RSSI())
-                    + "&fw=" + String(FW_VERSION);
-    } else {
-        displayUrl += "?rssi=" + String(WiFi.RSSI()) + "&fw=" + String(FW_VERSION);
-    }
+    String displayUrl = buildDisplayUrl(batteryPct, batteryMv);
 
     Serial1.print("Fetching: ");
     Serial1.println(displayUrl);
 
-    http.begin(displayUrl);
-    http.setTimeout(10000);
-
-    const char* headerKeys[] = {"ETag", "X-Refresh-Minutes", "X-Firmware-Version", "X-Firmware-MD5"};
-    http.collectHeaders(headerKeys, 4);
-
-    // Send cached ETag on timer wakes so unchanged screens skip download + redraw.
-    // Manual button wakes omit If-None-Match to always force a fresh render.
-    if (!isButtonWake && lastEtag[0] != '\0') {
-        http.addHeader("If-None-Match", lastEtag);
-    }
-
+    beginDisplayRequest(http, displayUrl, isButtonWake);
     int httpCode = http.GET();
+    if (httpCode <= 0) {
+        Serial1.printf("HTTP Response: %d (%s) - attempting recovery...\n",
+                       httpCode, http.errorToString(httpCode).c_str());
+        http.end();
+        preferredBssidValid = false;
+        preferredChannel = 0;
+
+        uint8_t failedBssid[6] = {0};
+        const uint8_t* curBssid = WiFi.BSSID();
+        bool haveBssid = (curBssid != nullptr);
+        if (haveBssid) memcpy(failedBssid, curBssid, 6);
+
+        ApCandidate alternates[3];
+        int altCount = haveBssid ? findAlternateAPs(failedBssid, alternates, 3) : 0;
+
+        if (altCount > 0) {
+            for (int i = 0; i < altCount && httpCode <= 0; i++) {
+                if (!connectCandidateAP(alternates[i])) continue;
+                displayUrl = buildDisplayUrl(batteryPct, batteryMv);
+                beginDisplayRequest(http, displayUrl, isButtonWake);
+                httpCode = http.GET();
+                if (httpCode <= 0) {
+                    Serial1.printf("Alternate AP HTTP Response: %d (%s)\n",
+                                   httpCode, http.errorToString(httpCode).c_str());
+                    http.end();
+                }
+            }
+        } else {
+            delay(300);
+            beginDisplayRequest(http, displayUrl, isButtonWake);
+            httpCode = http.GET();
+        }
+    }
     Serial1.printf("HTTP Response: %d\n", httpCode);
 
     if (httpCode == 200 || httpCode == 304) {
+        savePreferredBssid();
         String stagedFw = http.header("X-Firmware-Version");
         String stagedMd5 = http.header("X-Firmware-MD5");
         stagedFw.trim();

@@ -271,9 +271,17 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3 .
 arduino-cli upload --fqbn esp32:esp32:esp32s3 -p reterminal-display.local .
 ```
 
-**Tips:**
-- reTerminal must be powered on and connected to WiFi
-- OTA window is 10 seconds after wake cycle - may need to retry
+**Automatic Pull-OTA (Recommended — zero-touch over Wi-Fi):**
+Run `stage-pull-ota.sh` from your laptop/build machine to sync `.ino.example` → your local `.ino` (preserving credentials), compile with `arduino-cli`, compute the MD5, and atomically stage `reterminal.bin` + `metadata.json` on the Pi. The reTerminal will automatically download, verify MD5, flash, and reboot on its next scheduled wake (or green-button tap):
+```bash
+cd subway_train_times
+./stage-pull-ota.sh pi@<PI_HOST>          # sync + compile + stage on Pi
+./stage-pull-ota.sh --dry-run             # sync + compile + print MD5 only
+```
+
+**Button controls & push-OTA fallback:**
+- **Tap Green button**: instant manual screen refresh (also triggers pull-OTA if newer firmware is staged)
+- **Hold Green button (~1.5s, 3 fast LED blinks)**: opens a 20-second `ArduinoOTA` push-OTA window (`reterminal-display.local`)
 - If OTA fails repeatedly, fallback to USB upload
 
 ### Testing
