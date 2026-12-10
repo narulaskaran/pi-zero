@@ -1,8 +1,8 @@
 /**
  * reTerminal E1001 Display Firmware
  * Logic: Fetches a 1-bit BMP image from the Pi server with conditional ETag caching.
- * Features: Dynamic refresh rate, calibrated LiPo battery monitoring, fast RTC Wi-Fi
- *           reconnect, exponential failure backoff, button-gated OTA updates.
+ * Features: Dynamic refresh rate, calibrated LiPo battery monitoring, reliable DHCP
+ *           Wi-Fi reconnect, failure backoff, 14 uA EXT1 deep sleep, button-gated OTA.
  */
 
 #include <WiFi.h>
@@ -20,7 +20,7 @@ const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
 const char* OTA_HOSTNAME  = "reterminal-display";
 
 const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
-const int BACKOFF_MINUTES[] = {5, 15, 30};  // Consecutive failure backoff (avoids rapid retry storms)
+const int BACKOFF_MINUTES[] = {10, 20, 30};  // Consecutive failure backoff (avoids retry storms)
 const int BACKOFF_STEPS = sizeof(BACKOFF_MINUTES) / sizeof(BACKOFF_MINUTES[0]);
 
 // Battery monitoring - reTerminal E1001 specific
@@ -71,16 +71,6 @@ GxEPD2_DISPLAY_CLASS<GxEPD2_DRIVER_CLASS, MAX_HEIGHT(GxEPD2_DRIVER_CLASS)>
 RTC_DATA_ATTR uint8_t consecutiveFailures = 0;
 RTC_DATA_ATTR char lastEtag[64] = "";
 
-// Cached Wi-Fi parameters to skip full channel scan + DHCP on subsequent wakes
-RTC_DATA_ATTR bool rtcWifiValid = false;
-RTC_DATA_ATTR uint8_t rtcBssid[6] = {0};
-RTC_DATA_ATTR int32_t rtcChannel = 0;
-RTC_DATA_ATTR uint32_t rtcIp = 0;
-RTC_DATA_ATTR uint32_t rtcGateway = 0;
-RTC_DATA_ATTR uint32_t rtcSubnet = 0;
-RTC_DATA_ATTR uint32_t rtcDns1 = 0;
-RTC_DATA_ATTR uint32_t rtcDns2 = 0;
-
 // ==================== HELPER FUNCTIONS ====================
 /**
  * Convert resting 1S LiPo voltage to state-of-charge percentage using a
@@ -110,7 +100,7 @@ float voltageToLiPoPercent(float voltage) {
  * without RF transmit sag or ADC noise. Uses ESP32-S3 factory eFuse calibration
  * via analogReadMilliVolts() and turns GPIO21 back LOW immediately afterward.
  */
-float readBatteryPercentage() {
+float readBatteryPercentage(int& batteryMvOut) {
     // Step 1: Enable battery voltage divider
     pinMode(BATTERY_ENABLE_PIN, OUTPUT);
     digitalWrite(BATTERY_ENABLE_PIN, HIGH);
@@ -138,8 +128,9 @@ float readBatteryPercentage() {
     float adcMv = (float)totalMv / samples;
     float voltage = (adcMv / 1000.0f) * VOLTAGE_DIVIDER_RATIO;
     float percentage = voltageToLiPoPercent(voltage);
+    batteryMvOut = (int)roundf(voltage * 1000.0f);
 
-    Serial1.printf("Battery ADC: %.1f mV, voltage: %.2fV -> %.0f%%\n", adcMv, voltage, percentage);
+    Serial1.printf("Battery ADC: %.1f mV, voltage: %.3fV -> %.0f%%\n", adcMv, voltage, percentage);
     return percentage;
 }
 
@@ -151,49 +142,18 @@ bool waitForWiFi(unsigned long timeoutMs) {
     return WiFi.status() == WL_CONNECTED;
 }
 
-bool connectWiFi(bool& usedFastCache) {
-    usedFastCache = false;
-    WiFi.persistent(false);      // Don't write WiFi config to flash every boot (saves flash wear)
-    WiFi.setAutoReconnect(false);
+bool connectWiFi() {
+    // Plain DHCP association is far more reliable than cached BSSID/static-IP on
+    // band-steering routers that rotate channels or reject stale static leases.
+    WiFi.persistent(false);  // Don't write WiFi config to flash every boot (saves flash wear)
+    WiFi.setAutoReconnect(true);
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);        // Disable Wi-Fi modem sleep for faster, more reliable association
 
-    // Fast path: reuse cached BSSID, channel, and static IP to skip full scan + DHCP
-    if (rtcWifiValid) {
-        Serial1.printf("Fast-reconnecting WiFi (ch %d)...\n", rtcChannel);
-        WiFi.config(IPAddress(rtcIp), IPAddress(rtcGateway), IPAddress(rtcSubnet),
-                    IPAddress(rtcDns1), IPAddress(rtcDns2));
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD, rtcChannel, rtcBssid, true);
-        if (waitForWiFi(2000)) {
-            usedFastCache = true;
-            Serial1.printf("Fast WiFi connected in %lu ms (RSSI: %d dBm)\n", millis(), WiFi.RSSI());
-            return true;
-        }
-        Serial1.println("Fast WiFi failed; falling back to full scan + DHCP");
-        rtcWifiValid = false;
-        WiFi.disconnect(true, true);
-        delay(100);
-        WiFi.mode(WIFI_STA);
-        WiFi.setSleep(false);
-        WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
-    }
-
-    // Full scan + DHCP fallback
     Serial1.print("Connecting to WiFi...");
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    if (waitForWiFi(10000)) {
-        Serial1.printf("\nConnected! (RSSI: %d dBm)\n", WiFi.RSSI());
-        const uint8_t* bssid = WiFi.BSSID();
-        if (bssid != nullptr) {
-            memcpy(rtcBssid, bssid, 6);
-            rtcChannel = WiFi.channel();
-            rtcIp = (uint32_t)WiFi.localIP();
-            rtcGateway = (uint32_t)WiFi.gatewayIP();
-            rtcSubnet = (uint32_t)WiFi.subnetMask();
-            rtcDns1 = (uint32_t)WiFi.dnsIP(0);
-            rtcDns2 = (uint32_t)WiFi.dnsIP(1);
-            rtcWifiValid = (rtcIp != 0 && rtcChannel > 0);
-        }
+    if (waitForWiFi(15000)) {
+        Serial1.printf("\nConnected in %lu ms! IP=%s (RSSI: %d dBm, ch %d)\n",
+                       millis(), WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
         return true;
     }
 
@@ -298,18 +258,18 @@ void setupOTA() {
     ArduinoOTA.begin();
 }
 
-// Peripheral/panel enable rails driven LOW and latched during deep sleep
-static const gpio_num_t LOW_SLEEP_PINS[] = {
-    (gpio_num_t)EPD_RES_PIN,
-    (gpio_num_t)BATTERY_ENABLE_PIN,
-    (gpio_num_t)SD_EN_PIN,
-    (gpio_num_t)PDM_EN_PIN,
-    (gpio_num_t)BUZZER_EN_PIN,
-};
-
-void releaseSleepHolds() {
+// Release any GPIO holds left over from earlier firmware versions and return
+// BUTTON_PIN from RTC IO mode after EXT1 wakeup.
+void releaseLegacySleepHolds() {
     gpio_deep_sleep_hold_dis();
-    for (gpio_num_t pin : LOW_SLEEP_PINS) {
+    const gpio_num_t legacyPins[] = {
+        (gpio_num_t)EPD_RES_PIN,
+        (gpio_num_t)BATTERY_ENABLE_PIN,
+        (gpio_num_t)SD_EN_PIN,
+        (gpio_num_t)PDM_EN_PIN,
+        (gpio_num_t)BUZZER_EN_PIN,
+    };
+    for (gpio_num_t pin : legacyPins) {
         gpio_hold_dis(pin);
     }
     rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);
@@ -317,27 +277,22 @@ void releaseSleepHolds() {
 
 void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
     shutdownWiFi();
+    digitalWrite(BATTERY_ENABLE_PIN, LOW);
     digitalWrite(LED_PIN, HIGH);  // LED OFF (active LOW)
 
-    // Only hibernate/release SPI if we actually woke the e-ink panel this cycle
+    // Only hibernate/release SPI if we actually woke the e-ink panel this cycle.
+    // IMPORTANT: Do NOT pull EPD_RES_PIN (GPIO12) LOW or enable gpio_deep_sleep_hold_en()
+    // after display.hibernate() — pulling RES# LOW wakes the GDEY075T7 out of 1 uA
+    // hibernation into active reset (~2-3 mA), and holding digital GPIOs keeps the
+    // ESP32-S3 digital pad domain powered.
     if (displayInitialized) {
         display.hibernate();
         hspi.end();
     }
 
-    // Disable I2C bus and latch peripheral/panel enable rails LOW across deep sleep
-    gpio_set_direction((gpio_num_t)I2C_SDA_PIN, GPIO_MODE_DISABLE);
-    gpio_set_direction((gpio_num_t)I2C_SCL_PIN, GPIO_MODE_DISABLE);
-    for (gpio_num_t pin : LOW_SLEEP_PINS) {
-        pinMode(pin, OUTPUT);
-        digitalWrite(pin, LOW);
-        gpio_hold_en(pin);
-    }
-    gpio_deep_sleep_hold_en();
-
     esp_sleep_enable_timer_wakeup((uint64_t)sleepMinutes * 60ULL * 1000000ULL);
     if (BUTTON_WAKEUP_ENABLED) {
-        // EXT1 works alongside gpio_deep_sleep_hold_en() on ESP32-S3; keep RTC pull-up active
+        // Seeed E1001 official ~14 uA deep-sleep button wakeup (EXT1 + RTC pull-up)
         rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
         rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
         esp_sleep_enable_ext1_wakeup(1ULL << BUTTON_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
@@ -350,8 +305,8 @@ void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
 
 // ==================== MAIN LOGIC ====================
 void setup() {
-    // Release deep-sleep GPIO holds before touching any peripherals
-    releaseSleepHolds();
+    // Clear any leftover deep-sleep holds and release RTC IO on BUTTON_PIN
+    releaseLegacySleepHolds();
 
     // Run at 160 MHz for reliable Wi-Fi PHY/association, then drop to 80 MHz
     // once Wi-Fi shuts down (before the panel-bound e-ink refresh).
@@ -381,15 +336,15 @@ void setup() {
 
     // Measure resting battery voltage BEFORE turning on Wi-Fi
     float batteryPct = -1;
+    int batteryMv = -1;
     if (BATTERY_ADC_PIN != -1) {
-        batteryPct = readBatteryPercentage();
+        batteryPct = readBatteryPercentage(batteryMv);
     }
 
     int sleepMinutes = DEFAULT_SLEEP_MINUTES;
     bool displayInitialized = false;
-    bool usedFastWifi = false;
 
-    if (!connectWiFi(usedFastWifi)) {
+    if (!connectWiFi()) {
         sleepMinutes = nextFailureBackoffMinutes();
         Serial1.printf("WiFi failed - backing off for %d min (streak=%u)\n",
                        sleepMinutes, consecutiveFailures);
@@ -408,10 +363,15 @@ void setup() {
     }
 
     // Single combined request: fetches image (or 304) + X-Refresh-Minutes + ETag
+    // Include raw mV and Wi-Fi RSSI for server-log power/signal telemetry.
     HTTPClient http;
     String displayUrl = String(PI_SERVER_URL) + "/display.bmp";
     if (batteryPct >= 0) {
-        displayUrl += "?battery=" + String((int)roundf(batteryPct));
+        displayUrl += "?battery=" + String((int)roundf(batteryPct))
+                    + "&v=" + String(batteryMv)
+                    + "&rssi=" + String(WiFi.RSSI());
+    } else {
+        displayUrl += "?rssi=" + String(WiFi.RSSI());
     }
 
     Serial1.print("Fetching: ");
@@ -447,10 +407,6 @@ void setup() {
 
     if (httpCode != 200) {
         http.end();
-        // If fast-cached IP failed to reach the server, force fresh DHCP next wake
-        if (usedFastWifi && httpCode <= 0) {
-            rtcWifiValid = false;
-        }
         sleepMinutes = nextFailureBackoffMinutes();
         Serial1.printf("ERROR: HTTP request failed (%d) - backing off for %d min (streak=%u)\n",
                        httpCode, sleepMinutes, consecutiveFailures);
