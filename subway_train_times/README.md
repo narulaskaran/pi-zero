@@ -271,9 +271,20 @@ arduino-cli compile --fqbn esp32:esp32:esp32s3 .
 arduino-cli upload --fqbn esp32:esp32:esp32s3 -p reterminal-display.local .
 ```
 
-**Tips:**
-- reTerminal must be powered on and connected to WiFi
-- OTA window is 10 seconds after wake cycle - may need to retry
+**Automatic Pull-OTA (Recommended — zero-touch over Wi-Fi):**
+Stage a compiled `.bin` on the Pi and the reTerminal will automatically download, verify MD5, flash, and reboot on its next scheduled wake (or green-button tap):
+```bash
+# On laptop/build machine:
+arduino-cli compile --fqbn esp32:esp32:esp32s3 --output-dir /tmp/reterminal-ota \
+  subway_train_times/reterminal-sketch
+MD5=$(md5sum /tmp/reterminal-ota/reterminal-sketch.ino.bin | awk '{print $1}')
+scp /tmp/reterminal-ota/reterminal-sketch.ino.bin <PI>:~/pi-zero/subway_train_times/firmware/reterminal.bin
+ssh <PI> "printf '{\"version\": \"<NEW_FW_VERSION>\", \"md5\": \"%s\"}\n' '$MD5' > ~/pi-zero/subway_train_times/firmware/metadata.json"
+```
+
+**Button controls & push-OTA fallback:**
+- **Tap Green button**: instant manual screen refresh (also triggers pull-OTA if newer firmware is staged)
+- **Hold Green button (~1.5s, 3 fast LED blinks)**: opens a 20-second `ArduinoOTA` push-OTA window (`reterminal-display.local`)
 - If OTA fails repeatedly, fallback to USB upload
 
 ### Testing
