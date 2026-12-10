@@ -443,6 +443,11 @@ def get_status():
         }
         status["effective_intervals"] = intervals
         status["configured_intervals"] = intervals
+        staged = _staged_firmware()
+        status["staged_firmware"] = (
+            {"version": staged["version"], "md5": staged["md5"], "size": staged["size"]}
+            if staged else None
+        )
 
         return jsonify(status)
     except Exception as e:
@@ -511,6 +516,81 @@ def clear_overlays():
     return jsonify({"cleared": n})
 
 
+# ============ STAGED PULL-OTA FIRMWARE ============
+FIRMWARE_DIR = Path(__file__).parent / "firmware"
+_firmware_cache = {"sig": None, "data": None}
+_firmware_lock = threading.Lock()
+
+
+def _staged_firmware():
+    """Return metadata for a staged reTerminal pull-OTA binary, or None."""
+    meta_path = FIRMWARE_DIR / "metadata.json"
+    bin_path = FIRMWARE_DIR / "reterminal.bin"
+    try:
+        meta_st = meta_path.stat()
+        bin_st = bin_path.stat()
+    except OSError:
+        return None
+
+    sig = (str(FIRMWARE_DIR), meta_st.st_mtime_ns, bin_st.st_mtime_ns, bin_st.st_size)
+    with _firmware_lock:
+        if _firmware_cache["sig"] == sig:
+            return _firmware_cache["data"]
+
+    try:
+        meta = json.loads(meta_path.read_text())
+        version = str(meta.get("version", "")).strip()
+        if not version or len(version) > 47 or bin_st.st_size < 65536:
+            data = None
+        else:
+            actual_md5 = hashlib.md5(bin_path.read_bytes()).hexdigest()
+            expected_md5 = str(meta.get("md5", "")).strip().lower()
+            if expected_md5 and expected_md5 != actual_md5:
+                logger.warning("Staged firmware MD5 mismatch; ignoring staged binary")
+                data = None
+            else:
+                data = {
+                    "version": version,
+                    "md5": actual_md5,
+                    "size": bin_st.st_size,
+                    "path": bin_path,
+                }
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(f"Ignoring invalid staged firmware metadata: {exc}")
+        data = None
+
+    with _firmware_lock:
+        _firmware_cache["sig"] = sig
+        _firmware_cache["data"] = data
+    return data
+
+
+def _staged_firmware_headers(device_fw):
+    """Return pull-OTA response headers only when a newer/different build is staged."""
+    if not device_fw:
+        return {}
+    staged = _staged_firmware()
+    if not staged or staged["version"] == device_fw.strip():
+        return {}
+    return {
+        "X-Firmware-Version": staged["version"],
+        "X-Firmware-MD5": staged["md5"],
+    }
+
+
+@app.route("/firmware.bin")
+def serve_firmware_bin():
+    """Serve staged reTerminal ESP32-S3 pull-OTA firmware image."""
+    staged = _staged_firmware()
+    if not staged:
+        return jsonify({"error": "no staged firmware"}), 404
+    response = send_file(staged["path"], mimetype="application/octet-stream")
+    response.headers["X-Firmware-Version"] = staged["version"]
+    response.headers["X-Firmware-MD5"] = staged["md5"]
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.route("/display.bmp")
 def serve_bmp():
     # Get optional battery parameter (0-100)
@@ -529,6 +609,7 @@ def serve_bmp():
         "X-Refresh-Minutes": str(refresh_minutes),
         "Cache-Control": "no-cache",
     }
+    common_headers.update(_staged_firmware_headers(request.args.get("fw")))
 
     if _etag_matches(request.headers.get("If-None-Match"), etag):
         return "", 304, common_headers

@@ -2,11 +2,13 @@
  * reTerminal E1001 Display Firmware
  * Logic: Fetches a 1-bit BMP image from the Pi server with conditional ETag caching.
  * Features: Dynamic refresh rate, calibrated LiPo battery monitoring, reliable DHCP
- *           Wi-Fi reconnect, failure backoff, 14 uA EXT1 deep sleep, button-gated OTA.
+ *           Wi-Fi reconnect, failure backoff, 14 uA EXT1 deep sleep, server-triggered
+ *           pull-OTA on timer wakes, and button-gated push-OTA fallback.
  */
 
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <Update.h>
 #include <GxEPD2_BW.h>
 #include <ArduinoOTA.h>
 #include <math.h>
@@ -18,6 +20,7 @@ const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 const char* PI_SERVER_URL = "http://YOUR_PI_IP:5000";
 const char* OTA_HOSTNAME  = "reterminal-display";
+const char* FW_VERSION    = "2026.12.10-pull-ota-v1";
 
 const int DEFAULT_SLEEP_MINUTES = 30;  // Fallback sleep when server omits refresh rate
 const int BACKOFF_MINUTES[] = {10, 20, 30};  // Consecutive failure backoff (avoids retry storms)
@@ -27,10 +30,12 @@ const int BACKOFF_STEPS = sizeof(BACKOFF_MINUTES) / sizeof(BACKOFF_MINUTES[0]);
 const int BATTERY_ENABLE_PIN = 21;        // GPIO21: VBAT ENABLE (set HIGH only while sampling)
 const int BATTERY_ADC_PIN    = 1;         // GPIO1:  VBAT ADC
 const float VOLTAGE_DIVIDER_RATIO = 2.0;  // Two 10kΩ resistors on board
+const float MIN_PULL_OTA_BATTERY_PCT = 15.0f;  // Skip pull-OTA if battery is critically low
 
-// OTA only opens on manual green-button wakes (skipped on timer wakes to save battery)
+// Manual push-OTA only opens on green-button wakes; server-triggered pull-OTA runs
+// automatically on any wake when /display.bmp advertises a new X-Firmware-Version.
 const bool OTA_ENABLED = true;
-const int OTA_WAIT_SECONDS = 10;
+const int OTA_WAIT_SECONDS = 20;
 
 // Button wakeup - reTerminal E1001 has 3 buttons:
 //   GPIO3 = Green button, GPIO4 = Right white, GPIO5 = Left white
@@ -70,6 +75,7 @@ GxEPD2_DISPLAY_CLASS<GxEPD2_DRIVER_CLASS, MAX_HEIGHT(GxEPD2_DRIVER_CLASS)>
 // ==================== RTC STATE (survives deep sleep) ====================
 RTC_DATA_ATTR uint8_t consecutiveFailures = 0;
 RTC_DATA_ATTR char lastEtag[64] = "";
+RTC_DATA_ATTR char lastFailedOtaVersion[48] = "";
 
 // ==================== HELPER FUNCTIONS ====================
 /**
@@ -258,6 +264,115 @@ void setupOTA() {
     ArduinoOTA.begin();
 }
 
+void recordFailedOta(const String& version) {
+    if (version.length() > 0 && version.length() < sizeof(lastFailedOtaVersion)) {
+        strncpy(lastFailedOtaVersion, version.c_str(), sizeof(lastFailedOtaVersion) - 1);
+        lastFailedOtaVersion[sizeof(lastFailedOtaVersion) - 1] = '\0';
+    }
+}
+
+bool shouldAttemptPullOTA(const String& targetVersion, const String& expectedMd5, float batteryPct) {
+    if (targetVersion.length() == 0 || expectedMd5.length() != 32) {
+        return false;
+    }
+    if (targetVersion.equals(FW_VERSION)) {
+        return false;
+    }
+    if (lastFailedOtaVersion[0] != '\0' && targetVersion.equals(lastFailedOtaVersion)) {
+        Serial1.printf("Skipping previously failed pull-OTA version: %s\n", targetVersion.c_str());
+        return false;
+    }
+    if (batteryPct >= 0.0f && batteryPct < MIN_PULL_OTA_BATTERY_PCT) {
+        Serial1.printf("Battery too low (%.0f%%) for pull-OTA; deferring\n", batteryPct);
+        return false;
+    }
+    return true;
+}
+
+bool performPullOTA(const String& targetVersion, const String& expectedMd5) {
+    digitalWrite(LED_PIN, LOW);  // LED ON while pulling firmware
+    Serial1.printf("Pull-OTA: downloading %s (md5=%s)...\n",
+                   targetVersion.c_str(), expectedMd5.c_str());
+
+    HTTPClient otaHttp;
+    String fwUrl = String(PI_SERVER_URL) + "/firmware.bin";
+    otaHttp.begin(fwUrl);
+    otaHttp.setTimeout(30000);
+
+    int code = otaHttp.GET();
+    int totalLen = otaHttp.getSize();
+    if (code != 200 || totalLen < 65536) {
+        Serial1.printf("Pull-OTA: bad response (code=%d, len=%d)\n", code, totalLen);
+        otaHttp.end();
+        recordFailedOta(targetVersion);
+        return false;
+    }
+
+    if (!Update.begin((size_t)totalLen, U_FLASH)) {
+        Serial1.printf("Pull-OTA: Update.begin failed (%s)\n", Update.errorString());
+        otaHttp.end();
+        recordFailedOta(targetVersion);
+        return false;
+    }
+    Update.setMD5(expectedMd5.c_str());
+
+    WiFiClient* stream = otaHttp.getStreamPtr();
+    uint8_t chunk[2048];
+    int written = 0;
+    unsigned long lastDataMs = millis();
+    const unsigned long STALL_TIMEOUT_MS = 15000;
+
+    while (written < totalLen && (millis() - lastDataMs) < STALL_TIMEOUT_MS) {
+        int avail = stream->available();
+        if (avail > 0) {
+            int toRead = min((int)sizeof(chunk), min(avail, totalLen - written));
+            size_t n = stream->readBytes(chunk, toRead);
+            if (n > 0) {
+                if (Update.write(chunk, n) != n) {
+                    Serial1.printf("Pull-OTA: write error (%s)\n", Update.errorString());
+                    Update.abort();
+                    otaHttp.end();
+                    recordFailedOta(targetVersion);
+                    return false;
+                }
+                written += (int)n;
+                lastDataMs = millis();
+            }
+        } else {
+            delay(5);
+        }
+    }
+    otaHttp.end();
+
+    if (written != totalLen || !Update.end(true)) {
+        Serial1.printf("Pull-OTA: failed (written=%d/%d, err=%s)\n",
+                       written, totalLen, Update.errorString());
+        Update.abort();
+        recordFailedOta(targetVersion);
+        return false;
+    }
+
+    Serial1.printf("Pull-OTA: flashed %s (%d bytes); rebooting!\n",
+                   targetVersion.c_str(), written);
+    Serial1.flush();
+    lastFailedOtaVersion[0] = '\0';
+    consecutiveFailures = 0;
+    shutdownWiFi();
+    delay(100);
+    ESP.restart();
+    return true;
+}
+
+void blinkErrorLed(int flashes) {
+    for (int i = 0; i < flashes; i++) {
+        digitalWrite(LED_PIN, HIGH);
+        delay(120);
+        digitalWrite(LED_PIN, LOW);
+        delay(120);
+    }
+    digitalWrite(LED_PIN, HIGH);
+}
+
 // Release any GPIO holds left over from earlier firmware versions and return
 // BUTTON_PIN from RTC IO mode after EXT1 wakeup.
 void releaseLegacySleepHolds() {
@@ -292,7 +407,16 @@ void enterDeepSleep(int sleepMinutes, bool displayInitialized) {
 
     esp_sleep_enable_timer_wakeup((uint64_t)sleepMinutes * 60ULL * 1000000ULL);
     if (BUTTON_WAKEUP_ENABLED) {
+        // Wait for button release (max 2s) so level-triggered EXT1 does not re-fire
+        unsigned long releaseStart = millis();
+        while (digitalRead(BUTTON_PIN) == LOW && (millis() - releaseStart) < 2000) {
+            delay(20);
+        }
+        delay(50);  // Let 100 nF debounce cap settle HIGH
+
         // Seeed E1001 official ~14 uA deep-sleep button wakeup (EXT1 + RTC pull-up)
+        rtc_gpio_init((gpio_num_t)BUTTON_PIN);
+        rtc_gpio_set_direction((gpio_num_t)BUTTON_PIN, RTC_GPIO_MODE_INPUT_ONLY);
         rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
         rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
         esp_sleep_enable_ext1_wakeup(1ULL << BUTTON_PIN, ESP_EXT1_WAKEUP_ANY_LOW);
@@ -345,33 +469,39 @@ void setup() {
     bool displayInitialized = false;
 
     if (!connectWiFi()) {
+        if (isButtonWake) {
+            blinkErrorLed(5);  // Visual cue that button wake worked but Wi-Fi failed
+        }
         sleepMinutes = nextFailureBackoffMinutes();
         Serial1.printf("WiFi failed - backing off for %d min (streak=%u)\n",
                        sleepMinutes, consecutiveFailures);
         enterDeepSleep(sleepMinutes, false);
     }
 
-    // Only open the OTA wait window on manual button wakes
+    // Only open the push-OTA wait window on manual button wakes
     if (OTA_ENABLED && isButtonWake) {
         setupOTA();
         Serial1.printf("OTA enabled. Waiting %d seconds...\n", OTA_WAIT_SECONDS);
         unsigned long startTime = millis();
         while (millis() - startTime < (unsigned long)(OTA_WAIT_SECONDS * 1000)) {
             ArduinoOTA.handle();
-            delay(100);
+            delay(10);
         }
+        ArduinoOTA.handle();
+        ArduinoOTA.end();
     }
 
-    // Single combined request: fetches image (or 304) + X-Refresh-Minutes + ETag
-    // Include raw mV and Wi-Fi RSSI for server-log power/signal telemetry.
+    // Single combined request: fetches image (or 304) + X-Refresh-Minutes + ETag + pull-OTA headers
+    // Include raw mV, Wi-Fi RSSI, and firmware version for telemetry + pull-OTA checks.
     HTTPClient http;
     String displayUrl = String(PI_SERVER_URL) + "/display.bmp";
     if (batteryPct >= 0) {
         displayUrl += "?battery=" + String((int)roundf(batteryPct))
                     + "&v=" + String(batteryMv)
-                    + "&rssi=" + String(WiFi.RSSI());
+                    + "&rssi=" + String(WiFi.RSSI())
+                    + "&fw=" + String(FW_VERSION);
     } else {
-        displayUrl += "?rssi=" + String(WiFi.RSSI());
+        displayUrl += "?rssi=" + String(WiFi.RSSI()) + "&fw=" + String(FW_VERSION);
     }
 
     Serial1.print("Fetching: ");
@@ -380,8 +510,8 @@ void setup() {
     http.begin(displayUrl);
     http.setTimeout(10000);
 
-    const char* headerKeys[] = {"ETag", "X-Refresh-Minutes"};
-    http.collectHeaders(headerKeys, 2);
+    const char* headerKeys[] = {"ETag", "X-Refresh-Minutes", "X-Firmware-Version", "X-Firmware-MD5"};
+    http.collectHeaders(headerKeys, 4);
 
     // Send cached ETag on timer wakes so unchanged screens skip download + redraw.
     // Manual button wakes omit If-None-Match to always force a fresh render.
@@ -391,6 +521,22 @@ void setup() {
 
     int httpCode = http.GET();
     Serial1.printf("HTTP Response: %d\n", httpCode);
+
+    if (httpCode == 200 || httpCode == 304) {
+        String stagedFw = http.header("X-Firmware-Version");
+        String stagedMd5 = http.header("X-Firmware-MD5");
+        stagedFw.trim();
+        stagedMd5.trim();
+        if (shouldAttemptPullOTA(stagedFw, stagedMd5, batteryPct)) {
+            int headerRate = parseRefreshHeader(http);
+            http.end();
+            if (!performPullOTA(stagedFw, stagedMd5)) {
+                sleepMinutes = (headerRate > 0) ? headerRate : DEFAULT_SLEEP_MINUTES;
+                enterDeepSleep(sleepMinutes, false);
+            }
+            // performPullOTA restarts the ESP32 on success
+        }
+    }
 
     if (httpCode == 304) {
         int headerRate = parseRefreshHeader(http);

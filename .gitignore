@@ -62,3 +62,6 @@ lights.yaml
 subway_train_times/overlays.json
 subway_train_times/overlays.json.tmp
 subway_train_times/overlay_images/
+
+# Staged OTA firmware binaries (deployed directly to Pi)
+subway_train_times/firmware/
